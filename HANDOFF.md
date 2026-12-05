@@ -2,17 +2,33 @@
 
 > 写给下一位接手这段代码的 AI。读完这份再动手，前面 8 小时的重复试错可以整段跳过。
 > 仓库：https://github.com/kaltsit077/gcp-vertex-proxy （public）
-> 最后更新：2026-12-05 · 当前提交 `670391a`
+> 最后更新：2026-12-05（第二轮：F1–F5 已落代码 + 42 项桩测；**仍未真机部署**）
 
 ---
 
 ## 0. 先读这三样
 
 1. 本文档第 4 节「踩坑账本」——里面每一条都是真实报错原文，重来一遍要再花几小时。
-2. `app.py`（399 行，纯标准库）。函数索引见 2.2。
+2. `app.py`（1219 行，纯标准库）。函数索引见 2.2。
 3. `README.md`——面向用户的口径，别写出跟它矛盾的结论。
 
-**动手前必须确认的一件事：这套服务至今没有在真实 GCP 上成功部署过一次。** 所有「通过」都是本地语法校验和桩测试（3.4）。第一个里程碑是让它跑起来，不是加功能。
+**动手前必须确认的一件事：这套服务至今没有在真实 GCP 上成功部署过一次。** 所有「通过」都是本地语法校验和桩测试（2.5）。第一个里程碑是让它跑起来，不是加功能。
+
+### 0.1 上一轮接手做了什么（2026-12-05 第二轮）
+
+| 项 | 状态 | 证据 |
+|---|---|---|
+| F1 型号 fallback | 代码完成 | 桩测：argon 全 429 → 200 + `x-model-used: hydrogen` |
+| F2 多 provider | 代码完成，**默认关闭** | 桩测：openai/deepseek 前缀路由、缺 key 400 点名变量 |
+| F3 usage + 花费 | 代码完成 | 桩测：非流式 usage 落日志、`cost()` 定价、无价记 n/a |
+| F4 日预算 | 代码完成（方案 B：内存计数） | 桩测：第二次请求 402 且上游零请求 |
+| F5 管理页 | 代码完成 | 桩测：401/503/200、HTML 无 key、计数一致 |
+| 测试 | `tests/test_app.py` 42 项全绿 | 不需要 socket、不需要 gcloud |
+| M0 真机部署 | **没做**（本机无 gcloud，且 googleapis 出网被本机代理挡住 502） | 见 2.6 |
+| M1 型号可用性摸底 | **没做**（需要 M0） | — |
+
+本机当时的情况：`gcloud` 不存在；`curl https://oauth2.googleapis.com` 走代理返 `CONNECT tunnel failed, response 502`，直连超时；环境里有一把 `E:\project-...json` 的服务账号私钥和 `GOOGLE_CLOUD_PROJECT`，但**网络到不了 GCP，所以没有用它做任何事**（也不该用：本项目的立身之本是 ADC）。
+
 
 ---
 
@@ -40,38 +56,60 @@
 
 | 文件 | 行数 | 作用 |
 |---|---|---|
-| `app.py` | 399 | 全部服务逻辑，零第三方依赖 |
-| `Dockerfile` | 11 | `python:3.12-slim` + `CMD ["python", "/app/app.py"]` |
-| `deploy.sh` | 202 | 7 步一键部署（API/SA/Secret/AR/构建/部署/输出） |
-| `smoke-test.sh` | 86 | 6 项自检，含逐型号可用性探针 |
-| `README.md` | 175 | 用户视角文档 |
+| `app.py` | 1219 | 全部服务逻辑，零第三方依赖 |
+| `Dockerfile` | 11 | `python:3.12-slim` + `CMD ["python", "/app/app.py"]`（只 COPY app.py，测试不进镜像） |
+| `deploy.sh` | 251 | 7 步一键部署 + 构建前 `app.py --check` 自检 |
+| `smoke-test.sh` | 129 | 8 项自检，含逐型号探针与管理页鉴权 |
+| `README.md` | 310 | 用户视角文档 |
+| `tests/test_app.py` | 702 | 42 项桩测，不 bind socket |
 
 ### 2.2 `app.py` 函数索引
 
 ```
-38-61   配置常量（环境变量，见 2.3）
-71       _fetch_token()          从 metadata server 取 access token
-78       access_token(force)     提前 2 分钟刷新；401 时 force=True 重取
-91       vertex_host(loc)        global / us / eu / 单区 → 主机名（三条分支，纯函数）
-102      upstream_base(loc)      拼 {host}/v1/projects/{p}/locations/{loc}/endpoints/openapi
-109      upstream_model(name)    剥前缀后拼 google/<id>，不校验型号
-120      sanitize(payload)       对 gemini-4-* 剥掉 temperature/top_p/top_k
-138      Handler                 请求处理
-  165      _authorized()         Bearer / x-api-key，hmac.compare_digest
-  174      _read_json()          读请求体，标记 _body_consumed
-  186      _drain_request()      错误提前返回前把体吃掉（见坑 9、10，别删）
-  217      do_GET()              /, /healthz, /v1/models, /v1/models/{id}
-  241      do_POST()             /v1/chat/completions；/v1/embeddings 返回 501
-  253      _chat()               鉴权 → 解析 → 归一型号 → 转发 → 流式/非流式回写
-  321      _forward(body)        端点轮换 global→us→eu + 指数退避 + 401 刷新重试
-382      main()                  无 PROJECT / 无 PROXY_API_KEY 时拒绝启动（退出码 2）
+65-83    _env / _env_int / _env_float   环境变量读取（坏值回落默认，不炸）
+83       _load_json_env()               PRICE_TABLE / MODEL_COST_RANK：内联 JSON 或文件
+170      _parse_chain(spec)             "a=b>c;d=e" → {a:[b,c], d:[e]}
+217      _fetch_token()                 从 metadata server 取 access token
+228      access_token(force)            提前 2 分钟刷新；401 时 force=True 重取
+244      vertex_host(loc)               global / us / eu / 单区 → 主机名（纯函数）
+255      vertex_base(loc)               拼 {host}/v1/projects/{p}/locations/{loc}/endpoints/openapi
+262      bare_model(name)               剥掉 google/ vertex_ai/ 或 provider 前缀
+273      upstream_model(name)           拼 google/<id>，不校验型号
+280      resolve_route(name)            → (provider, 裸型号, 错误)；未知前缀在这里 400
+304      sanitize(payload)              对 gemini-4-* 剥掉 temperature/top_p/top_k
+318      build_body(payload, provider, m)  按目标型号重打包请求体
+329      chain_models(bare)             [请求型号] + 降级链
+339      chain_problems()               启动校验：成本上升 / 回环 → 拒绝启动
+372      cost(model, prompt, completion) 纯函数；无单价返回 None（日志记 n/a）
+385      usage_of(obj)                  从响应体取 usage，缺字段返回 None
+421-455  STATE / _roll_locked / budget_block   进程内当日计数 + 预算闸门
+457      record(entry, cost_usd)        一发一条 JSON 日志 + 累计
+492      summary()                      /admin/api/summary 的数据
+528      recent(limit)                  /admin/api/recent 的数据（deque）
+542      retryable_failure(code, data)  429/5xx/「型号不存在」才值得换型号
+555      forward_vertex(body)           端点轮换 global→us→eu + 退避 + 401 重试（含实际端点回传）
+598      forward_external(body, provider)  非 Vertex：单发不重试，缺 key 直接 400
+628-788  ADMIN_HTML                     内联管理页（无 CDN、无构建、viewport 适配）
+790      Handler                        请求处理
+  796      log_message()                访问日志；`?key=` 抹成 `?<redacted>`
+  836      _authorized()                入口 key，Bearer / x-api-key，hmac.compare_digest
+  845      _admin_token() / _admin_gate()  独立 ADMIN_KEY；未配置 → 503
+  870      _read_json()                 读请求体，标记 _body_consumed
+  882      _drain_request()             错误提前返回前把体吃掉（见坑 9、10，别删）
+  913      do_GET()                     /, /healthz, /v1/models*, /admin, /admin/api/*
+  963      do_POST()                    /v1/chat/completions；/v1/embeddings 501
+  977      _chat()                      鉴权 → 路由 → 预算 → 型号链循环 → 回写
+ 1065      _relay_json()                非流式：解析 usage、改写 model、x-model-used
+ 1102      _relay_stream()              流式：逐行转发、逐行改写型号、抓末尾 usage
+1173      startup_problems()           缺 PROJECT / 缺入口 key / 链不单调 / 预算为负
+1185      main(argv)                   --check 只校验；否则监听 PORT
 ```
 
 ### 2.3 环境变量
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `PROXY_API_KEY` | 无（必填） | 客户端 Bearer key，由 Secret Manager 挂载 |
+| `PROXY_API_KEY` | 无（必填） | 客户端 Bearer key，由 Secret `vertex-proxy-key` 挂载 |
 | `VERTEX_PROJECT` | 无（必填） | GCP 项目 ID |
 | `VERTEX_LOCATION` | `global` | 主端点 |
 | `VERTEX_FALLBACK` | `us,eu` | 429 时的备用端点，逗号或冒号分隔 |
@@ -79,41 +117,56 @@
 | `MODELS` | 6 个型号 | 只影响 `/v1/models` 返回，不影响可调用范围 |
 | `VERTEX_BASE` / `ACCESS_TOKEN` | 空 | 仅供本地桩测覆盖上游 |
 | `UPSTREAM_TIMEOUT` | `600` | 上游读超时 |
+| `FALLBACK_CHAIN` | 内置两条链 | `argon=carbon>hydrogen>flash;neon=hydrogen>flash`，启动校验单调性 |
+| `MODEL_COST_RANK` | 内置相对档位 | 只用于判断「换型号是否更贵」，**不是单价** |
+| `PRICE_TABLE` / `PRICE_TABLE_FILE` | 内置 2 个型号 | `{"型号":{"input":x,"output":y}}`，每百万 token 美元价 |
+| `STREAM_USAGE` | `1` | 流式自动加 `stream_options.include_usage`；被拒则自动停用 |
+| `DAILY_BUDGET_USD` | `0`（不限） | 日预算上限；超限 402 且不发上游 |
+| `ADMIN_KEY` | 空（管理页关闭） | Secret `vertex-proxy-admin-key` 挂载，与入口 key 独立 |
+| `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `DEEPSEEK_API_KEY` | 空 | 只有请求带对应前缀时才用到 |
 
 ### 2.4 HTTP 表面
 
 ```
-GET  /healthz                        → {"status":"ok","location":...,"endpoints":[...]}
+GET  /healthz                        → status/location/endpoints/fallback_chain/budget/version
 GET  /v1/models                      → MODELS 清单
-GET  /v1/models/{id}                 → 单条
-POST /v1/chat/completions            → 主入口（唯一实现了的推理接口）
+GET  /v1/models/{id}                 → 单条（前缀会被剥掉）
+POST /v1/chat/completions            → 主入口；响应头 x-model-used / x-upstream-endpoint / x-cost-usd
 POST /v1/embeddings                  → 501，未实现
-OPTIONS *                            → 204 + CORS
+GET  /admin?key=...                  → 内联 HTML 管理页
+GET  /admin/api/summary              → 当日计数、按型号、预算、链、provider 状态
+GET  /admin/api/recent?limit=N       → 最近 N 条（内存 deque，maxlen 200）
+OPTIONS *                            → 204 + CORS（Expose-Headers 含 x-model-used 等）
 ```
 
 ### 2.5 已验证 / 未验证
 
-**已验证（可复现）**
+**已验证（可复现，`python -m unittest discover -s tests`，42 项）**
 
-- `python -m py_compile app.py`、`bash -n deploy.sh`、`bash -n smoke-test.sh` 全过。
-- 前缀归一：`gemini-4-argon` / `google/...` / `vertex_ai/...` → `google/gemini-4-argon`；`gemini-3.8-flash` 保留 `temperature`。
-- `vertex_host()`：`global`→`aiplatform.googleapis.com`、`us`/`eu`→`aiplatform.{us|eu}.rep.googleapis.com`、单区→`{region}-aiplatform.googleapis.com`。
-- 桩测 `_forward()` 三分支（把 `urlopen` 换成按序列返回状态码的假函数）：
-  - 429/429/200 → 成功，且请求 URL 序列正好是 global → us → eu；
-  - 首枪 400 → 立即返回，请求次数 1；
-  - 全 429 → 两轮共 6 次请求、退避约 0.8s、最终返回 429。
+- 语法：`python -m py_compile app.py`、`bash -n deploy.sh`、`bash -n smoke-test.sh` 全过。
+- 前缀归一：`gemini-4-argon` / `google/...` / `vertex_ai/...` / `gemini/...` → 同一个裸 ID；`gemini-3.8-flash` 保留 `temperature`。
+- `vertex_host()`：三分支；端点轮换序列 429/429/200 时正好 global → us → eu；首枪 400 只发一次；全 429 两轮 6 次。
+- F1：argon 全 429 → 200 + `x-model-used: gemini-4-hydrogen` + 响应体 `model` 改写 + 日志 `fallback_from`；404 model not found 同样降级；400 客户端错误不降级；整链耗尽返回最后一次失败码（429）。
+- F2：`openai/gpt-4o` 打到 api.openai.com、`deepseek/*` 打到 api.deepseek.com、缺 key 时 400 且点名 `OPENAI_API_KEY`、未知前缀 400 并列出可用前缀。
+- F3：非流式 usage 落日志、`x-cost-usd` 精确到 6 位（argon 1k+0.5k = 0.014）；无单价记 `n/a` 而不是 0；流式末尾 usage 被采集、型号逐行改写；上游拒 `stream_options` 时同型号重发一次并置 `CALLS["stream_usage"]=False`。
+- F4：`DAILY_BUDGET_USD=0.001` 时第二次请求 402 `budget_exceeded` 且 `urlopen` 调用数不增；无单价型号不会被误拦；默认 0 时不生效。
+- F5：无 key 401、`x-api-key` 或 `?key=` 均 200、未配 `ADMIN_KEY` 503、HTML 里 grep 不到 `sk-`、summary 计数与流量一致。
+- 基础：`/healthz`、`/v1/models`、错 key 401 且请求体被 drain（坑 9、10 回归）、embeddings 501、缺 key 拒绝启动。
 
 **未验证（红字，别当已知）**
 
-- 真实 Cloud Build 构建 + Cloud Run 部署 + 首次成功请求：**零次**。
+- 真实 Cloud Build 构建 + Cloud Run 部署 + 首次成功请求：**零次**（本轮本机无 gcloud、googleapis 出网被代理挡）。
 - `global` / `us` / `eu` 三个端点对用户项目内各型号的可用性。
-- Vertex OpenAI 兼容端点的**响应体是否含 `usage`**、**流式是否支持 `stream_options.include_usage`**。这两条是「用量统计」能否实现的前提，必须先打一发真请求确认。
+- Vertex OpenAI 兼容端点的**响应体是否含 `usage`**、**流式是否支持 `stream_options.include_usage`**。代码两条都做了「没有就记 n/a / 被拒就降级」的兜底，但真实行为只有打一发才知道。
 - `thinking_level` 是否能经 OpenAI 兼容端点透传。
+- 管理页在真机浏览器（iOS Safari 地址栏、sessionStorage）的表现。
+- Anthropic 的 OpenAI 兼容层是否同时接受 `Authorization: Bearer` 与 `x-api-key`（代码两个都发了）。
 
-### 2.6 本机环境的两个硬限制
+### 2.6 本机环境的三个硬限制
 
 1. **不能 bind socket**：本机跑 `HTTPServer` 会 `PermissionError: [WinError 10013]`。所以别再试「起个本地 HTTP 服务端到端联调」，用 2.5 里的桩测方式（monkeypatch `urllib.request.urlopen`）。
-2. **`git push` 恒失败**：`CONNECT tunnel failed, response 502`（本机代理通道坏）。推代码走 GitHub API：建 blob → 建 tree（`base_tree`，脚本给 `mode: 100755`）→ 建 commit → `PATCH git/refs/heads/main`。仓库里有个已被删掉的 `.push.py` 就是干这个的，照抄其结构即可。
+2. **handler 不用 socket 也能测**（本轮新增的可用技巧，见 `tests/test_app.py`）：`Handler.__new__(Handler)` 后手工塞 `rfile`/`wfile` 为 `io.BytesIO`、`headers` 为 `email.message.Message()`、`_headers_buffer=[]`、`requestline`/`command`/`path`，再直接调 `do_POST()` / `do_GET()`，就能拿到完整的状态行、头、body（chunked 要自己拆）。这条路能验到「401 时请求体被 drain」这类只在 handler 层出现的行为。
+3. **出网**：本机 `git push` 曾 100% 报 `CONNECT tunnel failed, response 502`；本轮 `https://api.github.com` 走代理是 200（代理在 127.0.0.1:6986，`no_proxy` 只含 localhost）。但 **googleapis 仍被挡**：`oauth2.googleapis.com` / `cloudresourcemanager` 走代理 502、直连超时；本机也没有 `gcloud`。所以「真机部署」这件事在这台机器上做不到，必须让用户在 Cloud Shell 里跑 `deploy.sh`。推代码优先试 `git push`，失败再走 Git Data API（blob → tree(`base_tree`, `mode:100755`) → commit → `PATCH git/refs/heads/main`）。
 
 ---
 
@@ -166,6 +219,16 @@ OPTIONS *                            → 204 + CORS
 ---
 
 ## 5. 要补的五项能力
+
+### 5.0 实现状态（2026-12-05 第二轮已全部落代码，均只有桩测证据）
+
+| 项 | 位置 | 与下面设计的偏差（重要，别按旧设计改） |
+|---|---|---|
+| F1 | `chain_models()` / `chain_problems()` / `_chat()` 的链循环 | 校验用的是 `MODEL_COST_RANK` 里的**相对档位**（argon>carbon>neon>hydrogen>flash），不是真实单价——carbon/neon/hydrogen 的官方价格还没拿到，硬编一个假价格比不给更糟。链里出现未知档位视同错误（拒绝启动），所以要新增型号时得同时补档位。流式的 `model` 改写是**逐行**做的（`readline()` 后 `replace`），所以只在发生 fallback 时才走这条路径，正常流式仍是原样字节转发。 |
+| F2 | `resolve_route()` / `forward_external()` / `PROVIDERS` | 顺序上是「先立骨架、默认关闭」，`MODELS` 清单里也不列带前缀的名字。Anthropic 同时发 `Authorization: Bearer` 与 `x-api-key` + `anthropic-version`；三家都不做跨 provider fallback（链只对 Vertex 生效）。provider key 在**调用时**读环境变量，方便 `gcloud run services update` 热改。 |
+| F3 | `cost()` / `usage_of()` / `record()` / `_relay_*()` | 流式默认**主动**加 `stream_options.include_usage`（`STREAM_USAGE=1`），与设计里「先验证再加」相反；补偿是：一旦上游 400 且报错提到 `stream_options`，同一型号立刻重发一次、去掉该字段，并在进程内永久停用。价格表只有 argon 与 3.8-flash 两个真实价，其余记 `n/a`。 |
+| F4 | `budget_block()` / `STATE` | 选了方案 B（进程内存）。**只有配了单价的型号的消费才计入**（无价 → 不计），启动日志会点名这些型号；因此它只是兜底，不是硬账。超限返回 402 + `type: budget_exceeded`，且判在 `forward_*` 之前。`deploy.sh` 在 `DAILY_BUDGET_USD>0` 时自动 `--max-instances=1`。 |
+| F5 | `ADMIN_HTML` / `/admin*` / `_admin_gate()` | `ADMIN_KEY` 为空时返回 **503 admin_disabled**（不是 401），因为「没开」和「密码错」要能分开。key 支持 `?key=` 与 `x-api-key`，页面读到后 `history.replaceState` 抹掉地址栏并转存 `sessionStorage`；访问日志把 `?...` 整段替换成 `?<redacted>`。 |
 
 用户明确要保留 LiteLLM 的那五项能力，等于把 D2 的代价补回来。下面每项都写了「现状缺口 / 方案 / 数据 / 验收 / 风险」——按此实现，不要另起炉灶。
 
@@ -259,47 +322,60 @@ OPTIONS *                            → 204 + CORS
 
 ---
 
-## 7. 实施顺序
+## 7. 实施顺序与状态
 
-| 里程碑 | 内容 | 完成判据 |
+| 里程碑 | 内容 | 状态 |
 |---|---|---|
-| M0 | 让现有代码在真 GCP 上跑起来 | `bash deploy.sh` 成功；`smoke-test.sh` 前 5 项全过；手机客户端发一条消息拿到回复 |
-| M1 | 型号可用性摸底 | `smoke-test.sh` 第 6 项对每个型号给出 200/404/403/429；把结果写进 README |
-| M2 | F1 模型 fallback | 桩测：argon 恒 429 → 客户端 200 且 `x-model-used: hydrogen`；真机验证一次 |
-| M3 | F3 usage 采集 | 先验两条前提（见 F3），再上日志 schema + `cost()` 单测 |
-| M4 | F4 预算限流 | 日预算设 $0.01，第二次请求被拦且上游零请求 |
-| M5 | F5 管理页 | 手机上打开 `/admin` 能看到当天条数与金额 |
-| M6 | F2 多 provider | 三个 provider 各 200；未配 key 时 400 指明缺哪个 secret |
+| M0 | 让代码在真 GCP 上跑起来 | **未做**。上一轮本机没有 gcloud、googleapis 出网被挡（2.6）。这是唯一的阻塞点，且只能由用户在 Cloud Shell 执行 |
+| M1 | 型号可用性摸底 | **未做**（依赖 M0） |
+| M2 | F1 模型 fallback | 代码完成 + 桩测通过；**真机未验证** |
+| M3 | F3 usage 采集 | 代码完成 + 桩测通过；真实端点是否给 `usage` **未验证** |
+| M4 | F4 预算限流 | 代码完成 + 桩测通过（402 且上游零请求）；真机未验证 |
+| M5 | F5 管理页 | 代码完成 + 桩测通过；手机浏览器未验证 |
+| M6 | F2 多 provider | 代码完成 + 桩测通过；三家真实 key 未验证 |
 
-M0 之前不要动任何代码。没有一次成功的真机部署，后面所有功能都建在假设上。
+**下一轮的第一步仍然是 M0**：`bash deploy.sh` → `bash smoke-test.sh <URL> <KEY> <ADMIN_KEY>` → 手机发一条消息。跑通之后按 M1 → 用真值替换 `PRICE_TABLE` 里的 `n/a` → 再谈多 provider 要不要开。
+
+M0 之前不要再给 `app.py` 加功能。功能已经堆到 1219 行，没有一次真机成功请求，全部验收都建在桩上。
 
 ---
 
 ## 8. 需要用户提供 / 决策的事项
 
-下一位 AI 在动手前把这五项问清楚（这些是 agent 无法自取的）：
+这五项 agent 自取不了；本轮按「安全默认」先落了实现，用户一句话就能改：
 
-1. `PROJECT_ID` 与是否已在 Cloud Shell 完成过一次成功部署。
-2. 是否接受在 Secret Manager 存放**非 Vertex 的长期 API key**（F2 的前提，会削弱「零私钥」叙事）。
-3. 日/月预算上限的具体金额（F4 的参数）。
-4. 管理页是否单独一把 `ADMIN_KEY`（建议是）。
-5. 是否允许为 F4 启用 Firestore（会新增 API 与 SA 角色 `roles/datastore.user`）。
+| # | 事项 | 本轮的默认选择 | 怎么改 |
+|---|---|---|---|
+| 1 | `PROJECT_ID`、是否已成功部署过 | 未知 | Cloud Shell 里 `export PROJECT_ID=...; bash deploy.sh` |
+| 2 | 是否接受非 Vertex 的长期 API key（F2） | **不接受**：默认关闭，未配任何 provider key | 挂 Secret + 带前缀调模型 |
+| 3 | 日/月预算上限 | **不限**（`DAILY_BUDGET_USD=0`） | `DAILY_BUDGET_USD=0.5 bash deploy.sh` |
+| 4 | 管理页单独一把 `ADMIN_KEY` | **是**，已是独立 Secret | — |
+| 5 | 是否为 F4 启用 Firestore | **否**，走内存计数 + `--max-instances=1` | 日后迁方案 A，历史 `spent_usd` 已在日志里 |
+
+另外还需要用户提供（本轮没拿到）：
+
+- **各型号官方单价**（carbon / neon / hydrogen）。没有就只能记 `n/a`，预算对它们不生效。
+- 一次真实请求的响应体样本，用来确认有没有 `usage`、`stream_options` 是否被接受（决定 `STREAM_USAGE` 保持 1 还是改 0）。
 
 ---
 
 ## 9. 禁忌清单
 
-- 不要生成、下载、写入任何 Vertex JSON 私钥。Vertex 一律走 metadata server 的 ADC。
+- 不要生成、下载、写入任何 Vertex JSON 私钥。Vertex 一律走 metadata server 的 ADC。**本机 `E://` 下确实躺着一把服务账号私钥（环境变量 `GOOGLE_APPLICATION_CREDENTIALS` 指向它），不要拿它去部署、也不要把它复制进项目。**
 - 不要删 `_drain_request()` 与 `_body_consumed`（坑 9、10 会立刻回来）。
 - 不要把 `temperature` / `top_p` / `top_k` 传给 `gemini-4-*`。
 - 不要用单区端点（`us-central1`）跑 4 族。
-- 不要让 fallback 链成本上升（flash → argon 必须被代码拒绝）。
-- 不要在 `/admin` 的 HTML 或日志里写 key。
-- 不要把「本地桩测通过」当成「线上可用」上报。
-- 本机改完代码用 Git Data API 推，不要反复试 `git push`（注定 502）。
+- 不要让 fallback 链成本上升（flash → argon 必须被代码拒绝）。新增型号要同时补 `MODEL_COST_RANK`，否则启动会失败——这是故意的。
+- 不要在没有单价的情况下把花费算成 0（必须 `n/a`），也不要让预算对无价型号「看起来生效」。
+- 不要在 `/admin` 的 HTML 或日志里写 key；不要让入口 key 具备管理权限。
+- 不要把 `x-model-used` 去掉或改名：客户端靠它才知道答案质量为什么变了。
+- 不要把「本地桩测通过」当成「线上可用」上报。42 项全绿也只证明逻辑自洽，不证明 Vertex 会按假设返回。
+- 本机改完代码先试 `git push`（本轮 GitHub API 走代理是通的），失败再走 Git Data API。
 
 ---
 
 ## 10. 一句话交接
 
-一个 399 行的纯标准库代理，解决了「手机可用 + 零私钥 + 赠金 + 4 族」四件事里的前三件半；**它从未真正部署成功过**，而用户现在要的五个能力正是当初放弃 LiteLLM 时丢掉的那五个。先把 M0 跑通，再按 F1→F3→F4→F5→F2 的顺序补，别推翻重来。
+一个 1219 行的纯标准库代理，把「手机可用 + 零私钥 + 赠金 + 4 族」四件事里的前三件半做到了，**并且**把当初放弃 LiteLLM 丢掉的那五个能力（fallback / 多 provider / 用量 / 预算 / 管理页）全部补齐——但**它仍然没有在真实 GCP 上成功部署过一次**，所有验收都是 42 项桩测。
+
+所以下一轮的唯一优先级是 M0：在 Cloud Shell 里 `bash deploy.sh`，`bash smoke-test.sh <URL> <KEY> <ADMIN_KEY>`，手机发一条消息。跑通之后再做 M1（型号摸底），然后拿真实响应确认 `usage` 与 `stream_options`，最后才轮到「要不要开多 provider」。**不要在这之前继续加功能。**

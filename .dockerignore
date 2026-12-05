@@ -5,3 +5,4 @@ deploy.sh
 smoke-test.sh
 __pycache__
 *.pyc
+tests

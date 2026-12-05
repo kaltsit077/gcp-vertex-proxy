@@ -11,8 +11,15 @@
 #   SERVICE=vertex-proxy      服务名
 #   SA_NAME=litellm-vertex    运行时服务账号（复用已有的，只有 aiplatform.user）
 #   AR_REPO=litellm           镜像仓库（复用已有的）
-#   KEY_SECRET=vertex-proxy-key  入口密钥的 Secret 名
+#   KEY_SECRET=vertex-proxy-key          入口密钥的 Secret 名
+#   ADMIN_SECRET=vertex-proxy-admin-key  管理页密钥的 Secret 名（与入口密钥彻底分开）
+#   DAILY_BUDGET_USD=0        日预算上限（USD），0 = 不限；>0 时自动把 max-instances 压到 1
+#   STREAM_USAGE=1            流式请求自动要 usage（上游不认会自动降级）
+#   MAX_INSTANCES=            留空则按预算自动决定（有预算 1，没预算 5）
 set -euo pipefail
+
+# 始终在脚本所在目录执行：构建上下文是 "."，跟你在哪敲命令无关
+cd "$(dirname "${BASH_SOURCE[0]}")"
 
 PROJECT_ID="${PROJECT_ID:-$(gcloud config get-value project 2>/dev/null | tr -d '\r' || true)}"
 REGION="${REGION:-asia-northeast1}"
@@ -23,6 +30,9 @@ SA_NAME="${SA_NAME:-litellm-vertex}"
 BUILDER_NAME="${BUILDER_NAME:-litellm-builder}"
 AR_REPO="${AR_REPO:-litellm}"
 KEY_SECRET="${KEY_SECRET:-vertex-proxy-key}"
+ADMIN_SECRET="${ADMIN_SECRET:-vertex-proxy-admin-key}"
+DAILY_BUDGET_USD="${DAILY_BUDGET_USD:-0}"
+STREAM_USAGE="${STREAM_USAGE:-1}"
 # 只影响 /v1/models 那份清单（客户端下拉框）；留空则用 app.py 里的默认清单
 MODELS="${MODELS:-}"
 
@@ -36,6 +46,22 @@ ok()   { printf '  %sok%s  %s\n' "$C_OK" "$C_END" "$*"; }
 warn() { printf '  %s!!%s  %s\n' "$C_WARN" "$C_END" "$*"; }
 die()  { printf '  %sxx%s  %s\n' "$C_BAD" "$C_END" "$*" >&2; exit 1; }
 
+# 建（或沿用）一个存密钥的 Secret，并让运行时账号可读。
+# 第二参数是生成新密钥时的前缀，便于在日志里一眼区分入口密钥与管理密钥。
+ensure_secret() {
+  local name="$1" prefix="$2"
+  if gcloud secrets describe "${name}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+    ok "Secret 已存在，沿用现有密钥：${name}"
+  else
+    printf '%s' "${prefix}$(openssl rand -hex 24)" | gcloud secrets create "${name}" \
+      --data-file=- --replication-policy=automatic --project="${PROJECT_ID}" --quiet
+    ok "已生成新密钥并写入 ${name}"
+  fi
+  gcloud secrets add-iam-policy-binding "${name}" \
+    --member="serviceAccount:${SA_EMAIL}" \
+    --role="roles/secretmanager.secretAccessor" --project="${PROJECT_ID}" --quiet >/dev/null
+}
+
 log "0/7 检查环境"
 if [[ -z "${PROJECT_ID}" ]]; then
   die "没有项目 ID。请先 export PROJECT_ID=\"你的项目ID\""
@@ -47,6 +73,26 @@ command -v gcloud >/dev/null 2>&1 || die "找不到 gcloud，请在 Cloud Shell 
 ok "项目 ${PROJECT_ID} / 区域 ${REGION} / Vertex 端点 ${VERTEX_LOCATION}（429 时回退 ${VERTEX_FALLBACK}）"
 gcloud config set project "${PROJECT_ID}" --quiet >/dev/null
 ok "当前账号 $(gcloud config get-value account 2>/dev/null | tr -d '\r')"
+
+# 构建前先把配置跑一遍自检：fallback 链若出现「越换越贵」，这里就退出，不浪费一次构建
+if command -v python3 >/dev/null 2>&1; then
+  if VERTEX_PROJECT="${PROJECT_ID}" PROXY_API_KEY="check-only" \
+     DAILY_BUDGET_USD="${DAILY_BUDGET_USD}" \
+     python3 app.py --check; then
+    ok "app.py 配置自检通过（链 / 价格表 / 预算）"
+  else
+    die "app.py 配置自检未通过，先按上面的提示修好再部署"
+  fi
+else
+  warn "没有 python3，跳过配置自检"
+fi
+
+if [[ "${DAILY_BUDGET_USD}" != "0" ]]; then
+  MAX_INSTANCES="${MAX_INSTANCES:-1}"
+  warn "已开启日预算 ${DAILY_BUDGET_USD} USD：max-instances=${MAX_INSTANCES}（预算计数在进程内，多实例会各算一份）"
+else
+  MAX_INSTANCES="${MAX_INSTANCES:-5}"
+fi
 
 log "1/7 启用必要 API（已启用的会自动跳过，约 1 分钟）"
 gcloud services enable \
@@ -76,19 +122,10 @@ gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
   --role="roles/aiplatform.user" --condition=None --quiet >/dev/null
 ok "已授予 roles/aiplatform.user（只这一个）"
 
-log "3/7 入口密钥（Secret Manager）"
-if gcloud secrets describe "${KEY_SECRET}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
-  ok "Secret 已存在，沿用现有密钥：${KEY_SECRET}"
-else
-  NEW_KEY="sk-$(openssl rand -hex 24)"
-  printf '%s' "${NEW_KEY}" | gcloud secrets create "${KEY_SECRET}" \
-    --data-file=- --replication-policy=automatic --project="${PROJECT_ID}" --quiet
-  ok "已生成新密钥并写入 ${KEY_SECRET}"
-fi
-gcloud secrets add-iam-policy-binding "${KEY_SECRET}" \
-  --member="serviceAccount:${SA_EMAIL}" \
-  --role="roles/secretmanager.secretAccessor" --project="${PROJECT_ID}" --quiet >/dev/null
-ok "运行时账号可读取该 Secret"
+log "3/7 两把密钥（Secret Manager，入口与管理彻底分开）"
+ensure_secret "${KEY_SECRET}" "sk-"
+ensure_secret "${ADMIN_SECRET}" "sk-admin-"
+ok "运行时账号可读取两个 Secret；入口密钥不能进管理页"
 
 log "4/7 镜像仓库"
 if gcloud artifacts repositories describe "${AR_REPO}" \
@@ -140,10 +177,10 @@ gcloud builds submit --tag "${IMAGE}" --project="${PROJECT_ID}" \
 ok "镜像就绪：${IMAGE}"
 
 log "6/7 部署 Cloud Run"
-# 环境变量里带逗号时 gcloud 会当成多个键，所以有 MODELS 时换 ^@^ 作分隔符
-ENV_VARS="VERTEX_PROJECT=${PROJECT_ID},VERTEX_LOCATION=${VERTEX_LOCATION},VERTEX_FALLBACK=${VERTEX_FALLBACK},PYTHONUNBUFFERED=1"
+# 环境变量里带逗号时 gcloud 会当成多个键，所以统一用 ^@^ 作分隔符
+ENV_VARS="^@^VERTEX_PROJECT=${PROJECT_ID},VERTEX_LOCATION=${VERTEX_LOCATION},VERTEX_FALLBACK=${VERTEX_FALLBACK},DAILY_BUDGET_USD=${DAILY_BUDGET_USD},STREAM_USAGE=${STREAM_USAGE},PYTHONUNBUFFERED=1"
 if [[ -n "${MODELS}" ]]; then
-  ENV_VARS="^@^VERTEX_PROJECT=${PROJECT_ID},VERTEX_LOCATION=${VERTEX_LOCATION},VERTEX_FALLBACK=${VERTEX_FALLBACK},MODELS=${MODELS},PYTHONUNBUFFERED=1"
+  ENV_VARS="${ENV_VARS},MODELS=${MODELS}"
 fi
 DEPLOY_RC=0
 gcloud run deploy "${SERVICE}" \
@@ -154,12 +191,12 @@ gcloud run deploy "${SERVICE}" \
   --port=8080 \
   --cpu=1 --memory=512Mi \
   --concurrency=80 \
-  --min-instances=0 --max-instances=5 \
+  --min-instances=0 --max-instances="${MAX_INSTANCES}" \
   --timeout=3600 \
   --cpu-boost \
   --ingress=all \
   --set-env-vars="${ENV_VARS}" \
-  --set-secrets="PROXY_API_KEY=${KEY_SECRET}:latest" \
+  --set-secrets="PROXY_API_KEY=${KEY_SECRET}:latest,ADMIN_KEY=${ADMIN_SECRET}:latest" \
   --allow-unauthenticated \
   --quiet || DEPLOY_RC=$?
 
@@ -176,6 +213,7 @@ if [[ "${DEPLOY_RC}" != "0" ]]; then
     denied / permission                -> 运行时账号缺 roles/aiplatform.user
     upstream unreachable               -> 容器能起但调不到 Vertex，看 VERTEX_LOCATION
     429 / resource exhausted           -> 共享池挤，代理会自动换 us/eu 端点，仍 429 就是当下全满，重试即可
+    fallback 链成本上升 / 退出码 2      -> 部署前的配置自检应该已经拦下；检查 FALLBACK_CHAIN
 TIP
   exit 1
 fi
@@ -186,6 +224,8 @@ URL="$(gcloud run services describe "${SERVICE}" --region="${REGION}" \
         --project="${PROJECT_ID}" --format='value(status.url)' | tr -d '\r')"
 KEY="$(gcloud secrets versions access latest --secret="${KEY_SECRET}" \
         --project="${PROJECT_ID}" 2>/dev/null | tr -d '\r')"
+ADMIN="$(gcloud secrets versions access latest --secret="${ADMIN_SECRET}" \
+        --project="${PROJECT_ID}" 2>/dev/null | tr -d '\r')"
 
 printf '\n'
 printf '  %sBase URL%s   %s/v1\n' "$C_OK" "$C_END" "$URL"
@@ -193,10 +233,19 @@ printf '  %sAPI Key%s    %s\n' "$C_OK" "$C_END" "$KEY"
 printf '  %s模型%s       gemini-4-hydrogen / gemini-4-carbon / gemini-4-argon / gemini-4-neon\n' "$C_OK" "$C_END"
 printf '               gemini-3.8-flash / gemini-3.5-flash（模型名不校验，其他 ID 也能直填）\n'
 printf '\n'
-printf '  自检：bash smoke-test.sh "%s" "%s"\n' "$URL" "$KEY"
+printf '  %s管理页%s     %s/admin?key=%s\n' "$C_OK" "$C_END" "$URL" "$ADMIN"
+printf '               手机浏览器直接开，能看今日条数 / 花费 / 型号可用性 / 最近请求\n'
+printf '\n'
+printf '  自检：bash smoke-test.sh "%s" "%s" "%s"\n' "$URL" "$KEY" "$ADMIN"
 printf '  换 key：printf %%s "sk-$(openssl rand -hex 24)" | gcloud secrets versions add %s --data-file=-\n' "$KEY_SECRET"
 printf '\n'
 printf '  %s注意%s：这个地址是公网可达的，安全边界全在这把 key 上。\n' "$C_WARN" "$C_END"
 printf '        不要把 key 提交进任何 Git 仓库；泄露后立刻加新 secret 版本并重启服务：\n'
-printf '        gcloud run services update %s --region=%s --update-secrets=PROXY_API_KEY=%s:latest\n\n' \
+printf '        gcloud run services update %s --region=%s --update-secrets=PROXY_API_KEY=%s:latest\n' \
   "$SERVICE" "$REGION" "$KEY_SECRET"
+if [[ "${DAILY_BUDGET_USD}" != "0" ]]; then
+  printf '\n'
+  printf '  %s预算%s       每日 %s USD；只有 PRICE_TABLE 里有单价的型号才计入，\n' "$C_WARN" "$C_END" "${DAILY_BUDGET_USD}"
+  printf '        超限返回 402 budget_exceeded 且不向上游发请求。补单价用 PRICE_TABLE 环境变量下发。\n'
+fi
+printf '\n'
