@@ -392,10 +392,13 @@ def usage_of(obj) -> dict | None:
     c = u.get("completion_tokens")
     if p is None and c is None:
         return None
-    p = int(p or 0)
-    c = int(c or 0)
-    return {"prompt": p, "completion": c,
-            "total": int(u.get("total_tokens") or (p + c))}
+    try:
+        p = int(p or 0)
+        c = int(c or 0)
+        total = int(u.get("total_tokens") or (p + c))
+    except (TypeError, ValueError):      # 上游给了非数字，就当没有 usage
+        return None
+    return {"prompt": p, "completion": c, "total": total}
 
 
 # ============================================================ 统计 / 预算
