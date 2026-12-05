@@ -47,7 +47,8 @@ import json;d=json.load(open('/tmp/vp_chat.json'))
 print(repr(d['choices'][0]['message']['content'])[:60], 'model=', d.get('model'))" 2>/dev/null || echo '解析失败')"
 else
   bad "POST -> ${CODE}：$(head -c 400 /tmp/vp_chat.json)"
-  say "  404 / 400 且提示 model not found -> 该模型不在当前 Vertex 端点，换 VERTEX_LOCATION=us-central1 重部署"
+  say "  404 且提示 model not found      -> 该端点未铺这个型号。4 族只有 global/us/eu，单区（us-central1）没有"
+  say "  429 / resource exhausted       -> 共享池当下挤，不是配额用尽；代理已自动轮换 us/eu，仍 429 就隔几秒重试"
   say "  403 permission                      -> 运行时账号缺 roles/aiplatform.user 或项目未开通 Vertex"
 fi
 
@@ -73,7 +74,8 @@ for m in ${PROBE_MODELS}; do
     -d "{\"model\":\"${m}\",\"messages\":[{\"role\":\"user\",\"content\":\"回复一个字：好\"}],\"max_tokens\":64,\"temperature\":0.7}" || echo 000)
   case "${C}" in
     200) say "$(printf '\033[32m可用\033[0m')  ${m}" ;;
-    404) say "$(printf '\033[33m不存在\033[0m') ${m}  （当前端点没上这个型号，换 VERTEX_LOCATION 试）" ;;
+    404) say "$(printf '\033[33m不存在\033[0m') ${m}  （该端点没铺这个型号；4 族只在 global/us/eu）" ;;
+    429) say "$(printf '\033[33m全满\033[0m') ${m}  （三个端点当下都没容量，重试）" ;;
     403) say "$(printf '\033[33m无权限\033[0m') ${m}  （项目/账号没开通该模型）" ;;
     *)   say "$(printf '\033[33m%s\033[0m' "${C}")  ${m}  $(head -c 200 /tmp/vp_probe.json)" ;;
   esac

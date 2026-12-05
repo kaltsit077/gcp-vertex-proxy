@@ -12,7 +12,9 @@ Vertex AI OpenAI 兼容代理
 环境变量：
   PROXY_API_KEY     必填。客户端要带的 Bearer key（由 Secret 挂载）
   VERTEX_PROJECT    必填。GCP 项目 ID
-  VERTEX_LOCATION   可选。默认 global，可填 us-central1 等
+  VERTEX_LOCATION   可选。默认 global，可填 global / us / eu / us-central1
+  VERTEX_FALLBACK   可选。主端点连续 429 时换着打的备用端点，冒号或逗号分隔，
+                    默认 us:eu。Gemini 4 族只铺在 global / us / eu 三个多区域端点
   PORT              可选。监听端口，默认 8080（Cloud Run 注入）
   MODELS            可选。逗号分隔，仅影响 /v1/models 的返回内容
   VERTEX_BASE       可选。覆盖上游 base，供本地自测
@@ -25,6 +27,8 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import random
+import re
 import sys
 import time
 import urllib.error
@@ -33,6 +37,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PROJECT = os.environ.get("VERTEX_PROJECT", "").strip()
 LOCATION = os.environ.get("VERTEX_LOCATION", "global").strip() or "global"
+# 429 是共享池容量不足，不是配额用尽；换一个端点往往立刻通。
+# Gemini 4 族只有 global / us / eu 三个多区域端点，所以默认在这三者之间轮换。
+FALLBACK = [x.strip() for x in re.split(r"[,:]", os.environ.get("VERTEX_FALLBACK", "us,eu"))
+            if x.strip()]
+ENDPOINTS = [LOCATION] + [x for x in FALLBACK if x != LOCATION]
+RETRY_ROUNDS = int(os.environ.get("RETRY_ROUNDS", "2"))
+BACKOFF = (0.6, 1.6)
 PROXY_KEY = os.environ.get("PROXY_API_KEY", "").strip()
 PORT = int(os.environ.get("PORT", "8080"))
 MODELS = [m.strip() for m in os.environ.get(
@@ -77,13 +88,22 @@ def access_token(force: bool = False) -> str:
     return _tok["value"]
 
 
-def upstream_base() -> str:
+def vertex_host(loc: str) -> str:
+    """global -> aiplatform.googleapis.com
+    us / eu  -> aiplatform.us.rep.googleapis.com（多区域代表端点，主机名不同）
+    其余单区 -> {region}-aiplatform.googleapis.com"""
+    if loc == "global":
+        return "aiplatform.googleapis.com"
+    if loc in ("us", "eu"):
+        return "aiplatform.%s.rep.googleapis.com" % loc
+    return "%s-aiplatform.googleapis.com" % loc
+
+
+def upstream_base(loc: str) -> str:
     if BASE_OVERRIDE:
         return BASE_OVERRIDE
-    host = ("aiplatform.googleapis.com" if LOCATION == "global"
-            else "%s-aiplatform.googleapis.com" % LOCATION)
     return "https://%s/v1/projects/%s/locations/%s/endpoints/openapi" % (
-        host, PROJECT, LOCATION)
+        vertex_host(loc), PROJECT, loc)
 
 
 def upstream_model(name: str) -> str:
@@ -198,7 +218,7 @@ class Handler(BaseHTTPRequestHandler):
         self._body_consumed = False
         path = self.path.split("?")[0].rstrip("/")
         if path in ("/healthz", "/health"):
-            self._json(200, {"status": "ok", "location": LOCATION})
+            self._json(200, {"status": "ok", "location": LOCATION, "endpoints": ENDPOINTS})
             return
         if path in ("", "/"):
             self._json(200, {
@@ -245,10 +265,9 @@ class Handler(BaseHTTPRequestHandler):
         payload = sanitize(payload)
         stream = bool(payload.get("stream"))
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        url = upstream_base() + "/chat/completions"
 
         started = time.time()
-        resp, failure = self._forward(url, body)
+        resp, failure = self._forward(body)
         if failure is not None:
             code, data = failure
             self.send_response(code)
@@ -299,32 +318,52 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
         log("POST chat model=%s -> %d (%.1fs)" % (payload["model"], resp.status, time.time() - started))
 
-    def _forward(self, url: str, body: bytes):
-        """返回 (响应对象, None) 或 (None, (状态码, 响应体))。token 过期时自动刷新重试一次。"""
-        last_err = None
-        for attempt in (0, 1):
-            token = access_token(force=attempt == 1)
-            req = urllib.request.Request(url, data=body, method="POST", headers={
-                "Authorization": "Bearer " + token,
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-            })
-            try:
-                return urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT), None
-            except urllib.error.HTTPError as exc:
-                data = exc.read()
-                if exc.code == 401 and attempt == 0:
-                    log("上游 401，刷新 token 后重试")
-                    last_err = (exc.code, data)
-                    continue
-                return None, (exc.code, data)
-            except Exception as exc:  # 网络层失败
-                msg = "上游不可达：%s: %s" % (type(exc).__name__, exc)
-                log(msg)
-                return None, (502, json.dumps(
-                    {"error": {"message": msg, "type": "upstream_error", "code": 502}},
-                    ensure_ascii=False).encode("utf-8"))
-        return None, last_err
+    def _forward(self, body: bytes):
+        """返回 (响应对象, None) 或 (None, (状态码, 响应体))。
+
+        429 在随用随付下是「共享池当下挤」，不是配额用尽（官方 429 文档原文：
+        Resource exhausted, please try again later）。所以按端点轮换 + 指数退避重试：
+        同一秒里 global 满、us/eu 还空着是常态。400/404 这类跟端点无关的错误立刻返回。
+        """
+        last = None
+        for rnd in range(RETRY_ROUNDS):
+            for loc in ENDPOINTS:
+                url = upstream_base(loc) + "/chat/completions"
+                for attempt in (0, 1):
+                    token = access_token(force=attempt == 1)
+                    req = urllib.request.Request(url, data=body, method="POST", headers={
+                        "Authorization": "Bearer " + token,
+                        "Content-Type": "application/json",
+                        "Accept": "application/json",
+                    })
+                    try:
+                        resp = urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT)
+                        if loc != LOCATION:
+                            log("端点 %s 抢到容量，本次改用它" % loc)
+                        return resp, None
+                    except urllib.error.HTTPError as exc:
+                        data = exc.read()
+                        if exc.code == 401 and attempt == 0:
+                            log("端点 %s 返回 401，刷新 token 后重试" % loc)
+                            last = (exc.code, data)
+                            continue
+                        if exc.code == 429 or exc.code >= 500:
+                            last = (exc.code, data)
+                            log("端点 %s 返回 %d，换下一个端点" % (loc, exc.code))
+                            break
+                        return None, (exc.code, data)      # 400 / 404：换端点也没用
+                    except Exception as exc:               # 网络层失败，同样换端点
+                        msg = "上游不可达（%s）：%s: %s" % (loc, type(exc).__name__, exc)
+                        log(msg)
+                        last = (502, json.dumps(
+                            {"error": {"message": msg, "type": "upstream_error", "code": 502}},
+                            ensure_ascii=False).encode("utf-8"))
+                        break
+            if rnd + 1 < RETRY_ROUNDS:
+                wait = BACKOFF[min(rnd, len(BACKOFF) - 1)] + random.uniform(0, 0.5)
+                log("所有端点都没容量，%.1fs 后再来一轮" % wait)
+                time.sleep(wait)
+        return None, last
 
 
 class Server(ThreadingHTTPServer):
@@ -349,7 +388,8 @@ def main() -> int:
         return 2
     log("启动：project=%s location=%s port=%d models=%d 个" % (
         PROJECT, LOCATION, PORT, len(MODELS)))
-    log("上游：%s" % upstream_base())
+    log("上游端点（按顺序轮换）：%s" % " -> ".join(ENDPOINTS))
+    log("首个端点完整 URL：%s" % upstream_base(ENDPOINTS[0]))
     httpd = Server(("0.0.0.0", PORT), Handler)
     httpd.serve_forever()
     return 0

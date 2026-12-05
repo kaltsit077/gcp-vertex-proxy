@@ -112,11 +112,37 @@ token 由 Cloud Run 的实例身份签发，磁盘上从来没有 `*.json` 凭�
 | 部署报 `container failed to start and listen on the port` | 容器没起来，日志里有真因 | 脚本已经自动打印最近 40 条日志；先看那一段 |
 | 日志里 `缺少 PROXY_API_KEY` | Secret 没挂上 | 检查 `--set-secrets=PROXY_API_KEY=<secret>:latest`，以及 secret 是否有新版本 |
 | 调用返回 401 | key 不对，或客户端没带 `Authorization: Bearer` | 用 `gcloud secrets versions access latest --secret=vertex-proxy-key` 核对 |
-| 调用返回 404 / `model not found` | 该模型不在当前 Vertex 端点 | `VERTEX_LOCATION=us-central1 bash deploy.sh` 重部署，或换一个模型 ID |
+| 调用返回 404 / `model not found` | 该端点没铺这个型号。**Gemini 4 族只有 `global` / `us` / `eu` 三个多区域端点**，单区 `us-central1` 上没有 | 换模型 ID，或 `VERTEX_LOCATION=us bash deploy.sh`（4 族别用单区） |
+| 调用返回 429 `RESOURCE_EXHAUSTED` | 随用随付下这是**共享池当下挤**，不是配额用尽（官方 429 文档：Resource exhausted, please try again later） | 代理已内置端点轮换 + 退避，见下节 |
 | 调用返回 403 `permission` | 运行时账号缺 `roles/aiplatform.user`，或项目没开通 Vertex | `gcloud projects add-iam-policy-binding ... --role=roles/aiplatform.user` |
 | 返回 502 `上游不可达` | 容器到 Vertex 的出网断了 | 本项目内网调用一般不会；若是 `VERTEX_LOCATION` 拼错会直接 404，不是 502 |
 | 客户端一直转圈，无输出 | 客户端没开流式，或走的是非流式但被中间层缓冲 | `bash smoke-test.sh` 第 5 项验证服务端流式正常，问题在客户端 |
 | 构建报 `PERMISSION_DENIED: iam.serviceAccounts.get` | 用了项目默认 Compute 账号（新项目里默认 disabled） | 本脚本始终传 `--service-account=<完整资源名>`；手敲命令时别漏这个参数 |
+
+## 429 怎么治
+
+`429 RESOURCE_EXHAUSTED` 在随用随付下**不代表配额用完了**。Google 自己的 429 文档把它写成「分配给处理请求的容量被超了」，标准随用随付页更直接：429 不代表固定配额被耗尽，只表示某个共享资源当下竞争激烈。所以同一句请求 10:00:03 失败、10:00:05 就可能成功，跟你的赠金余额没关系。
+
+代理这层做了两件事：
+
+1. **端点轮换**。`ENDPOINTS = global -> us -> eu`，某个端点回 429 立刻换下一个再打；400/404 这类跟端点无关的错误不重试，直接返回。Gemini 4 族只铺在这三个多区域端点，且三者算力池不同步，global 挤的时候 us/eu 经常还有余量。
+2. **指数退避**。三个端点全 429 时停 0.6s 再来一轮，共 2 轮（`RETRY_ROUNDS` 可调），带随机抖动避免和别的客户端同拍。
+
+端点主机名不一样，代理已按 `us`/`eu` 自动切到代表端点：
+
+| location | 主机 |
+|---|---|
+| `global` | `aiplatform.googleapis.com` |
+| `us` | `aiplatform.us.rep.googleapis.com` |
+| `eu` | `aiplatform.eu.rep.googleapis.com` |
+| 单区（`us-central1` 等） | `us-central1-aiplatform.googleapis.com` |
+
+几个已知事实，避免误判：
+
+- 4 族**不支持单区**端点。之前 `404 就换 us-central1` 的建议对 4 族是错的，只对 2.5/3.x 成立。
+- 429 不计费，失败请求也基本不产生 token 费用，放心重试。
+- 客户端自己再叠一层固定间隔重试会把情况弄更糟（持续重试会一直踩在限流上），交给代理的一次轮换就够。
+- 2026 年 11 月中旬起，Gemini 4 族在 global 上的 429 是社区普遍现象，Google 开发者论坛有专门的长帖；这不是你项目的配置问题。
 
 ## 换 key / 清理
 

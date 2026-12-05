@@ -6,7 +6,8 @@
 #
 # 可覆盖的参数（前面加环境变量即可）：
 #   REGION=asia-northeast1    Cloud Run 区域
-#   VERTEX_LOCATION=global    Vertex 端点区域（global / us-central1 / asia-northeast1）
+#   VERTEX_LOCATION=global    Vertex 端点（global / us / eu / us-central1）
+#   VERTEX_FALLBACK=us:eu     主端点连续 429 时换着打的备用端点
 #   SERVICE=vertex-proxy      服务名
 #   SA_NAME=litellm-vertex    运行时服务账号（复用已有的，只有 aiplatform.user）
 #   AR_REPO=litellm           镜像仓库（复用已有的）
@@ -16,6 +17,7 @@ set -euo pipefail
 PROJECT_ID="${PROJECT_ID:-$(gcloud config get-value project 2>/dev/null | tr -d '\r' || true)}"
 REGION="${REGION:-asia-northeast1}"
 VERTEX_LOCATION="${VERTEX_LOCATION:-global}"
+VERTEX_FALLBACK="${VERTEX_FALLBACK:-us:eu}"
 SERVICE="${SERVICE:-vertex-proxy}"
 SA_NAME="${SA_NAME:-litellm-vertex}"
 BUILDER_NAME="${BUILDER_NAME:-litellm-builder}"
@@ -42,7 +44,7 @@ if [[ ! "${PROJECT_ID}" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]]; then
   die "项目 ID 不合法：[${PROJECT_ID}]。它形如 my-project-123456，不能含中文或空格"
 fi
 command -v gcloud >/dev/null 2>&1 || die "找不到 gcloud，请在 Cloud Shell 里执行"
-ok "项目 ${PROJECT_ID} / 区域 ${REGION} / Vertex 端点 ${VERTEX_LOCATION}"
+ok "项目 ${PROJECT_ID} / 区域 ${REGION} / Vertex 端点 ${VERTEX_LOCATION}（429 时回退 ${VERTEX_FALLBACK}）"
 gcloud config set project "${PROJECT_ID}" --quiet >/dev/null
 ok "当前账号 $(gcloud config get-value account 2>/dev/null | tr -d '\r')"
 
@@ -139,9 +141,9 @@ ok "镜像就绪：${IMAGE}"
 
 log "6/7 部署 Cloud Run"
 # 环境变量里带逗号时 gcloud 会当成多个键，所以有 MODELS 时换 ^@^ 作分隔符
-ENV_VARS="VERTEX_PROJECT=${PROJECT_ID},VERTEX_LOCATION=${VERTEX_LOCATION},PYTHONUNBUFFERED=1"
+ENV_VARS="VERTEX_PROJECT=${PROJECT_ID},VERTEX_LOCATION=${VERTEX_LOCATION},VERTEX_FALLBACK=${VERTEX_FALLBACK},PYTHONUNBUFFERED=1"
 if [[ -n "${MODELS}" ]]; then
-  ENV_VARS="^@^VERTEX_PROJECT=${PROJECT_ID},VERTEX_LOCATION=${VERTEX_LOCATION},MODELS=${MODELS},PYTHONUNBUFFERED=1"
+  ENV_VARS="^@^VERTEX_PROJECT=${PROJECT_ID},VERTEX_LOCATION=${VERTEX_LOCATION},VERTEX_FALLBACK=${VERTEX_FALLBACK},MODELS=${MODELS},PYTHONUNBUFFERED=1"
 fi
 DEPLOY_RC=0
 gcloud run deploy "${SERVICE}" \
@@ -172,7 +174,8 @@ if [[ "${DEPLOY_RC}" != "0" ]]; then
   常见真因与对策：
     Missing PROXY_API_KEY / 退出码 2   -> Secret 没挂上，检查 --set-secrets 与 secret 版本
     denied / permission                -> 运行时账号缺 roles/aiplatform.user
-    upstream unreachable               -> 容器能起但调不到 Vertex，看 VERTEX_LOCATION 是否为 global
+    upstream unreachable               -> 容器能起但调不到 Vertex，看 VERTEX_LOCATION
+    429 / resource exhausted           -> 共享池挤，代理会自动换 us/eu 端点，仍 429 就是当下全满，重试即可
 TIP
   exit 1
 fi
