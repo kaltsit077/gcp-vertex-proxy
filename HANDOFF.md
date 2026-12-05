@@ -218,7 +218,7 @@ OPTIONS *                            → 204 + CORS（Expose-Headers 含 x-model
 
 ---
 
-## 5. 要补的五项能力
+## 5. 五项能力的原始设计（已全部落代码，先读 5.0）
 
 ### 5.0 实现状态（2026-12-05 第二轮已全部落代码，均只有桩测证据）
 
@@ -230,7 +230,7 @@ OPTIONS *                            → 204 + CORS（Expose-Headers 含 x-model
 | F4 | `budget_block()` / `STATE` | 选了方案 B（进程内存）。**只有配了单价的型号的消费才计入**（无价 → 不计），启动日志会点名这些型号；因此它只是兜底，不是硬账。超限返回 402 + `type: budget_exceeded`，且判在 `forward_*` 之前。`deploy.sh` 在 `DAILY_BUDGET_USD>0` 时自动 `--max-instances=1`。 |
 | F5 | `ADMIN_HTML` / `/admin*` / `_admin_gate()` | `ADMIN_KEY` 为空时返回 **503 admin_disabled**（不是 401），因为「没开」和「密码错」要能分开。key 支持 `?key=` 与 `x-api-key`，页面读到后 `history.replaceState` 抹掉地址栏并转存 `sessionStorage`；访问日志把 `?...` 整段替换成 `?<redacted>`。 |
 
-用户明确要保留 LiteLLM 的那五项能力，等于把 D2 的代价补回来。下面每项都写了「现状缺口 / 方案 / 数据 / 验收 / 风险」——按此实现，不要另起炉灶。
+用户明确要保留 LiteLLM 的那五项能力，等于把 D2 的代价补回来。下面每项是**当初的设计书**，其中「现状缺口」写的是第一轮的状态，**现在已经不是缺口**；实际实现与这里的偏差集中在 5.0，改代码前先看那张表。
 
 ### F1 模型 fallback（优先级最高，改动最小）
 
@@ -304,7 +304,9 @@ OPTIONS *                            → 204 + CORS（Expose-Headers 含 x-model
 
 ---
 
-## 6. 路线选择（必须先定，再动手）
+## 6. 路线选择（已定为 A，无需再问）
+
+第一轮建议走 A（继续自写），本轮已按 A 落地，五项能力都在同一个文件里，没有引入 LiteLLM。下面保留当时的对比，供日后要接三个以上 provider 时参考。
 
 | | A 继续自写（推荐） | B 改回 LiteLLM（自建镜像，不用官方镜像） |
 |---|---|---|
