@@ -166,7 +166,7 @@ OPTIONS *                            → 204 + CORS（Expose-Headers 含 x-model
 
 1. **不能 bind socket**：本机跑 `HTTPServer` 会 `PermissionError: [WinError 10013]`。所以别再试「起个本地 HTTP 服务端到端联调」，用 2.5 里的桩测方式（monkeypatch `urllib.request.urlopen`）。
 2. **handler 不用 socket 也能测**（本轮新增的可用技巧，见 `tests/test_app.py`）：`Handler.__new__(Handler)` 后手工塞 `rfile`/`wfile` 为 `io.BytesIO`、`headers` 为 `email.message.Message()`、`_headers_buffer=[]`、`requestline`/`command`/`path`，再直接调 `do_POST()` / `do_GET()`，就能拿到完整的状态行、头、body（chunked 要自己拆）。这条路能验到「401 时请求体被 drain」这类只在 handler 层出现的行为。
-3. **出网**：本机 `git push` 曾 100% 报 `CONNECT tunnel failed, response 502`；本轮 `https://api.github.com` 走代理是 200（代理在 127.0.0.1:6986，`no_proxy` 只含 localhost）。但 **googleapis 仍被挡**：`oauth2.googleapis.com` / `cloudresourcemanager` 走代理 502、直连超时；本机也没有 `gcloud`。所以「真机部署」这件事在这台机器上做不到，必须让用户在 Cloud Shell 里跑 `deploy.sh`。推代码优先试 `git push`，失败再走 Git Data API（blob → tree(`base_tree`, `mode:100755`) → commit → `PATCH git/refs/heads/main`）。
+3. **出网**：本机 `git push` 曾 100% 报 `CONNECT tunnel failed, response 502`；本轮 `https://api.github.com` 走代理是 200（代理在 127.0.0.1:6986，`no_proxy` 只含 localhost）。但 **googleapis 仍被挡**：`oauth2.googleapis.com` / `cloudresourcemanager` 走代理 502、直连超时；本机也没有 `gcloud`。所以「真机部署」这件事在这台机器上做不到，必须让用户在 Cloud Shell 里跑 `deploy.sh`。推代码优先试 `git push`，失败就跑 **`python tools/push.py`**（本轮新加的脚本：blob → tree(`base_tree`) → commit → `PATCH refs/heads/main`，并且会断言新 tree 的 SHA 与本地 `HEAD^{tree}` 完全一致——不一致就停，不会把远端删掉的文件悄悄吞掉）。它要求先在本地 `git commit`，然后只推 HEAD 的内容。
 
 ---
 
