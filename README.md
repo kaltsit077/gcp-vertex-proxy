@@ -1,0 +1,131 @@
+# gcp-vertex-proxy
+
+把 Vertex AI 变成任何设备都能用的 OpenAI 兼容接口。手机、平板、另一台电脑都能连，**本机不需要开机**，**全程不产生任何 JSON 私钥文件**。
+
+```
+手机 / 任意客户端  --HTTPS Bearer key-->  Cloud Run（本仓库，~130 MB 镜像）
+                                              |
+                                    运行时服务账号（ADC，metadata server 取短期 token）
+                                              |
+                                      Vertex AI  OpenAI 兼容端点
+```
+
+## 它和 LiteLLM 那套的区别
+
+| | 本仓库 | LiteLLM |
+|---|---|---|
+| 镜像体积 | ~130 MB（`python:3.12-slim`，零 pip 依赖） | ~2 GB |
+| 冷启动 | 1–2 秒 | 十几秒起 |
+| 配置 | 3 个环境变量 | `config.yaml` + Secret 挂载 + 四段配置 |
+| 代码量 | 一个 300 行的 `app.py`，只用标准库 | 上游项目 |
+| 提供的能力 | `chat/completions`（含流式）+ `models` | 虚拟 key、预算、审计、多 provider 路由、fallback |
+| 启动失败的面 | 只有「端口有没有在听」 | 入口、venv、依赖、secret 挂载、配置解析都可能断 |
+
+它不做的：虚拟 key、用量统计、多 provider 路由。单人要的就是「一眼能看懂、坏了能立刻定位」，多余能力都是失败面。
+
+## 一键部署
+
+在 Cloud Shell 里：
+
+```bash
+git clone https://github.com/kaltsit077/gcp-vertex-proxy.git
+cd gcp-vertex-proxy
+export PROJECT_ID="你的项目ID"
+bash deploy.sh
+```
+
+7 步全自动：启用 API → 建/复用运行时服务账号（只授 `roles/aiplatform.user`）→ 建入口密钥 Secret → 建/复用镜像仓库 → Cloud Build 构建（自带构建账号，不碰项目默认禁用账号）→ 部署 Cloud Run → 打印地址与密钥。
+
+结束时屏幕上是这三行，抄到客户端即可：
+
+```
+Base URL   https://vertex-proxy-xxxxx-an.a.run.app/v1
+API Key    sk-................................
+模型       gemini-2.5-flash / gemini-2.5-flash-lite / gemini-2.5-pro
+```
+
+再跑一次自检（5 项，含流式）：
+
+```bash
+bash smoke-test.sh "https://vertex-proxy-xxxxx-an.a.run.app" "sk-..."
+```
+
+## 客户端里填什么
+
+| 字段 | 值 |
+|---|---|
+| API 地址 / Base URL | `https://vertex-proxy-xxxxx-an.a.run.app/v1`（**必须带 `/v1`**） |
+| API Key | `sk-...`，就是部署时打印的那把 |
+| 模型 ID | `gemini-2.5-flash` |
+
+模型名会自动归一：填 `gemini-2.5-flash`、`google/gemini-2.5-flash`、`vertex_ai/gemini-2.5-flash` 都被转成上游要的 `google/gemini-2.5-flash`。**不在白名单里的模型也能透传**——想用 `gemini-2.5-pro` 或更新的型号，直接填即可，代理不拦。
+
+`/v1/models` 返回的是 `MODELS` 环境变量里那份清单（默认 3 个），只影响客户端下拉框显示什么，不影响实际可调用范围。
+
+## 免私钥到底免在哪
+
+容器里的 `app.py` 每次启动只做一件事：向 `http://metadata.google.internal/.../token` 取 access token，`Metadata-Flavor: Google` 头即可，1 小时过期、提前 2 分钟自动刷新，401 时还会刷新重试一次。
+
+token 由 Cloud Run 的实例身份签发，磁盘上从来没有 `*.json` 凭据文件，也不存在需要轮换的长期密钥。这就是「切断私钥泄露风控」的实质：不是换个地方存 key，是根本不生成 key。
+
+## 计费与赠金
+
+- **Vertex 调用**：按 token 计费，账单挂在 `PROJECT_ID` 上，**GCP 试用赠金（免费试用额度）直接抵扣**，不需要额外开通。
+- **Cloud Run**：`--min-instances=0`，没有人调用时实例缩到零，不产生计算费用；每月免费额度足够个人使用。
+- **Cloud Build / Artifact Registry**：构建消耗少量构建分钟，镜像存 130 MB，都在免费额度内。
+- 想控成本就选 `gemini-2.5-flash` 或 `flash-lite`，别把 `pro` 设成默认。
+
+## 和「免费 Gemini API key」的关系
+
+两条路互不冲突，建议**都配上**，客户端里 Vertex 当主力、AI Studio 直连当兜底：
+
+| | 本代理（Vertex） | Gemini API key（AI Studio） |
+|---|---|---|
+| 依赖电脑开机 | 否 | 否 |
+| 依赖 GCP 项目 | 是（有赠金即可） | 否 |
+| 额度 | 项目级配额，比免费层宽 | 免费层量化到「次/天 + 次/分」 |
+| 是否需要暴露 key 到手机 | 是（`sk-` 入口密钥） | 是（`AIza...`） |
+| 数据是否可能被用于训练 | 否（Vertex 付费服务条款） | 免费层可能被用于改进产品 |
+
+## 排错表
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 部署报 `container failed to start and listen on the port` | 容器没起来，日志里有真因 | 脚本已经自动打印最近 40 条日志；先看那一段 |
+| 日志里 `缺少 PROXY_API_KEY` | Secret 没挂上 | 检查 `--set-secrets=PROXY_API_KEY=<secret>:latest`，以及 secret 是否有新版本 |
+| 调用返回 401 | key 不对，或客户端没带 `Authorization: Bearer` | 用 `gcloud secrets versions access latest --secret=vertex-proxy-key` 核对 |
+| 调用返回 404 / `model not found` | 该模型不在当前 Vertex 端点 | `VERTEX_LOCATION=us-central1 bash deploy.sh` 重部署，或换一个模型 ID |
+| 调用返回 403 `permission` | 运行时账号缺 `roles/aiplatform.user`，或项目没开通 Vertex | `gcloud projects add-iam-policy-binding ... --role=roles/aiplatform.user` |
+| 返回 502 `上游不可达` | 容器到 Vertex 的出网断了 | 本项目内网调用一般不会；若是 `VERTEX_LOCATION` 拼错会直接 404，不是 502 |
+| 客户端一直转圈，无输出 | 客户端没开流式，或走的是非流式但被中间层缓冲 | `bash smoke-test.sh` 第 5 项验证服务端流式正常，问题在客户端 |
+| 构建报 `PERMISSION_DENIED: iam.serviceAccounts.get` | 用了项目默认 Compute 账号（新项目里默认 disabled） | 本脚本始终传 `--service-account=<完整资源名>`；手敲命令时别漏这个参数 |
+
+## 换 key / 清理
+
+```bash
+# 换一把新 key（旧 key 立即失效，Cloud Run 滚动新版本）
+printf '%s' "sk-$(openssl rand -hex 24)" | gcloud secrets versions add vertex-proxy-key --data-file=-
+gcloud run services update vertex-proxy --region=asia-northeast1 \
+  --update-secrets=PROXY_API_KEY=vertex-proxy-key:latest
+
+# 用完清掉，不再占项目资源
+gcloud run services delete vertex-proxy --region=asia-northeast1 --quiet
+gcloud secrets delete vertex-proxy-key --quiet
+gcloud iam service-accounts delete litellm-vertex@<PROJECT_ID>.iam.gserviceaccount.com --quiet
+gcloud iam service-accounts delete litellm-builder@<PROJECT_ID>.iam.gserviceaccount.com --quiet
+```
+
+`roles/aiplatform.user` 和镜像仓库如果还被别的服务用着（比如那套 LiteLLM），别急着删。
+
+## 安全边界
+
+- 地址是公网可达的，安全边界全在 `sk-` 那把 key 上：48 位十六进制，`openssl rand -hex 24` 生成，不进 Git。
+- 泄露的处置是发新 secret 版本 + `update-secrets`，旧 key 立刻失效。
+- 要更严：把 `--allow-unauthenticated` 去掉，改成 `--no-allow-unauthenticated` 后用 `gcloud run services proxy` 或内网负载均衡调用；也可以加 Cloud Armor 限速。
+- 本仓库没有任何凭据，`PROJECT_ID` 也不在代码里，全部运行时注入。
+
+## 已验证 / 未验证
+
+**已在本地验证（用桩上游 + 真实 HTTP 往返）**：健康检查、模型列表、错误 key 401、缺 key 拒绝启动、缺项目拒绝启动、模型名前缀归一（三种写法都落到 `google/xxx`）、非流式推理、流式 SSE（3 个 delta 块 + `[DONE]`）、上游不可达时的 502 JSON、404、501、CORS 预检、同一条长连接上 401→200 连续复用、畸形 JSON 400、客户端中途断开不影响后续请求。`deploy.sh` / `smoke-test.sh` 通过 `bash -n`，`app.py` 通过 `py_compile`。
+
+**未验证**：真实 GCP 上的构建与部署（这里没有你的项目凭据），以及 Vertex 在 `global` 端点对你账号的实际模型可用性。这两项以 `deploy.sh` 与 `smoke-test.sh` 在 Cloud Shell 里的输出为准。
