@@ -36,7 +36,11 @@ LOCATION = os.environ.get("VERTEX_LOCATION", "global").strip() or "global"
 PROXY_KEY = os.environ.get("PROXY_API_KEY", "").strip()
 PORT = int(os.environ.get("PORT", "8080"))
 MODELS = [m.strip() for m in os.environ.get(
-    "MODELS", "gemini-2.5-flash,gemini-2.5-flash-lite,gemini-2.5-pro").split(",") if m.strip()]
+    "MODELS",
+    "gemini-4-hydrogen,gemini-4-carbon,gemini-4-argon,gemini-4-neon,"
+    "gemini-3.8-flash,gemini-3.5-flash").split(",") if m.strip()]
+# Gemini 4 系列把这几个采样参数删掉了，客户端默认会带，直接丢掉免得上游 400
+DROP_PARAMS = ("temperature", "top_p", "top_k")
 BASE_OVERRIDE = os.environ.get("VERTEX_BASE", "").rstrip("/")
 TOKEN_OVERRIDE = os.environ.get("ACCESS_TOKEN", "")
 TOKEN_URL = os.environ.get(
@@ -83,13 +87,28 @@ def upstream_base() -> str:
 
 
 def upstream_model(name: str) -> str:
-    """客户端可能填 gemini-2.5-flash / google/... / vertex_ai/...，统一成上游要的 google/xxx。"""
+    """客户端可能填 gemini-2.5-flash / google/... / vertex_ai/...，统一成上游要的 google/xxx。
+    不校验型号：gemini-4-argon、gemini-3.8-flash 这类新 ID 原样透传，上游认不认由 Vertex 决定。"""
     n = (name or "").strip()
     for prefix in ("vertex_ai/", "vertex/", "gemini/", "google/"):
         if n.startswith(prefix):
             n = n[len(prefix):]
             break
     return "google/" + n if n else n
+
+
+def sanitize(payload: dict) -> dict:
+    """gemini-4-* 已移除 temperature/top_p/top_k，传了会被上游拒。这几个参数在新模型上
+    本来就不起作用，剥掉比让客户端改配置省事。"""
+    model = str(payload.get("model", ""))
+    if not (model.startswith("google/gemini-4") or model.startswith("gemini-4")):
+        return payload
+    dropped = [k for k in DROP_PARAMS if k in payload]
+    for k in dropped:
+        payload.pop(k, None)
+    if dropped:
+        log("%s 不支持 %s，已剥离" % (model, ",".join(dropped)))
+    return payload
 
 
 def model_entry(mid: str) -> dict:
@@ -223,6 +242,7 @@ class Handler(BaseHTTPRequestHandler):
 
         raw_model = str(payload.get("model", "") or "")
         payload["model"] = upstream_model(raw_model)
+        payload = sanitize(payload)
         stream = bool(payload.get("stream"))
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         url = upstream_base() + "/chat/completions"

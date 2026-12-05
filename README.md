@@ -41,10 +41,11 @@ bash deploy.sh
 ```
 Base URL   https://vertex-proxy-xxxxx-an.a.run.app/v1
 API Key    sk-................................
-模型       gemini-2.5-flash / gemini-2.5-flash-lite / gemini-2.5-pro
+模型       gemini-4-hydrogen / gemini-4-carbon / gemini-4-argon / gemini-4-neon
+           gemini-3.8-flash / gemini-3.5-flash
 ```
 
-再跑一次自检（5 项，含流式）：
+再跑一次自检（6 项，含流式与各型号可用性探针）：
 
 ```bash
 bash smoke-test.sh "https://vertex-proxy-xxxxx-an.a.run.app" "sk-..."
@@ -56,11 +57,27 @@ bash smoke-test.sh "https://vertex-proxy-xxxxx-an.a.run.app" "sk-..."
 |---|---|
 | API 地址 / Base URL | `https://vertex-proxy-xxxxx-an.a.run.app/v1`（**必须带 `/v1`**） |
 | API Key | `sk-...`，就是部署时打印的那把 |
-| 模型 ID | `gemini-2.5-flash` |
+| 模型 ID | `gemini-4-hydrogen` |
 
-模型名会自动归一：填 `gemini-2.5-flash`、`google/gemini-2.5-flash`、`vertex_ai/gemini-2.5-flash` 都被转成上游要的 `google/gemini-2.5-flash`。**不在白名单里的模型也能透传**——想用 `gemini-2.5-pro` 或更新的型号，直接填即可，代理不拦。
+模型名会自动归一：填 `gemini-4-hydrogen`、`google/gemini-4-hydrogen`、`vertex_ai/gemini-4-hydrogen` 都被转成上游要的 `google/gemini-4-hydrogen`。**模型名不校验**——官方目录里有什么就能填什么，代理不拦。
 
-`/v1/models` 返回的是 `MODELS` 环境变量里那份清单（默认 3 个），只影响客户端下拉框显示什么，不影响实际可调用范围。
+Gemini 4 族现役四个 ID（2026 年 10–11 月 GA）：
+
+| 型号 ID | 定位 |
+|---|---|
+| `gemini-4-neon` | 高性能编码、多步推理，延迟低，偏 agentic |
+| `gemini-4-hydrogen` | 速度与效率优先，日常编码 / 工具调用（原来的 flash 位） |
+| `gemini-4-carbon` | 前沿模型，复杂长任务、金融法律安全科学 |
+| `gemini-4-argon` | 最强，统一 1M 上下文、最长 1M 解码 |
+
+`gemini-3.8-flash` / `gemini-3.5-flash` 仍在可用期（到 2027 年），`gemini-2.5-*` 已于 2026-10-20 全系弃用，别再填。
+
+两点和旧模型不同，代理已经替你处理了：
+
+- **`temperature` / `top_p` / `top_k` 被移除**。客户端默认会带 `temperature: 1`，代理对 `gemini-4-*` 会先剥掉这三个参数再转发，不用改客户端。
+- **思考档位改成 `thinking_level`**（`LOW`/`MEDIUM`/`HIGH`/`XHIGH`，后三个里 XHIGH 只有 neon/hydrogen 支持），旧的 `thinking_budget` 不再生效。
+
+`/v1/models` 返回的是 `MODELS` 环境变量里那份清单（默认上面 6 个），只影响客户端下拉框显示什么，不影响实际可调用范围。要改清单：`MODELS=a,b,c bash deploy.sh`。
 
 ## 免私钥到底免在哪
 
@@ -73,7 +90,8 @@ token 由 Cloud Run 的实例身份签发，磁盘上从来没有 `*.json` 凭�
 - **Vertex 调用**：按 token 计费，账单挂在 `PROJECT_ID` 上，**GCP 试用赠金（免费试用额度）直接抵扣**，不需要额外开通。
 - **Cloud Run**：`--min-instances=0`，没有人调用时实例缩到零，不产生计算费用；每月免费额度足够个人使用。
 - **Cloud Build / Artifact Registry**：构建消耗少量构建分钟，镜像存 130 MB，都在免费额度内。
-- 想控成本就选 `gemini-2.5-flash` 或 `flash-lite`，别把 `pro` 设成默认。
+- 想控成本就选 `gemini-4-hydrogen` 或 `gemini-3.5-flash`，别把 `argon` 设成默认。
+- **赠金能不能覆盖 4 系列**：代理这层管不着，得看账单。调用几次之后去 Billing → Reports，筛选 Vertex AI、按 SKU 看是被 `Credits` 抵扣还是落成实际扣款；4 族在官方文档里标的是「可短期限购买」，属于新上架 GA 型号，抵扣规则以账单为准。
 
 ## 和「免费 Gemini API key」的关系
 

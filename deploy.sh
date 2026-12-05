@@ -21,6 +21,8 @@ SA_NAME="${SA_NAME:-litellm-vertex}"
 BUILDER_NAME="${BUILDER_NAME:-litellm-builder}"
 AR_REPO="${AR_REPO:-litellm}"
 KEY_SECRET="${KEY_SECRET:-vertex-proxy-key}"
+# 只影响 /v1/models 那份清单（客户端下拉框）；留空则用 app.py 里的默认清单
+MODELS="${MODELS:-}"
 
 if [[ -t 1 ]]; then
   C_OK=$'\033[32m'; C_WARN=$'\033[33m'; C_BAD=$'\033[31m'; C_DIM=$'\033[2m'; C_END=$'\033[0m'
@@ -136,6 +138,11 @@ gcloud builds submit --tag "${IMAGE}" --project="${PROJECT_ID}" \
 ok "镜像就绪：${IMAGE}"
 
 log "6/7 部署 Cloud Run"
+# 环境变量里带逗号时 gcloud 会当成多个键，所以有 MODELS 时换 ^@^ 作分隔符
+ENV_VARS="VERTEX_PROJECT=${PROJECT_ID},VERTEX_LOCATION=${VERTEX_LOCATION},PYTHONUNBUFFERED=1"
+if [[ -n "${MODELS}" ]]; then
+  ENV_VARS="^@^VERTEX_PROJECT=${PROJECT_ID},VERTEX_LOCATION=${VERTEX_LOCATION},MODELS=${MODELS},PYTHONUNBUFFERED=1"
+fi
 DEPLOY_RC=0
 gcloud run deploy "${SERVICE}" \
   --image="${IMAGE}" \
@@ -149,7 +156,7 @@ gcloud run deploy "${SERVICE}" \
   --timeout=3600 \
   --cpu-boost \
   --ingress=all \
-  --set-env-vars="VERTEX_PROJECT=${PROJECT_ID},VERTEX_LOCATION=${VERTEX_LOCATION},PYTHONUNBUFFERED=1" \
+  --set-env-vars="${ENV_VARS}" \
   --set-secrets="PROXY_API_KEY=${KEY_SECRET}:latest" \
   --allow-unauthenticated \
   --quiet || DEPLOY_RC=$?
@@ -180,7 +187,8 @@ KEY="$(gcloud secrets versions access latest --secret="${KEY_SECRET}" \
 printf '\n'
 printf '  %sBase URL%s   %s/v1\n' "$C_OK" "$C_END" "$URL"
 printf '  %sAPI Key%s    %s\n' "$C_OK" "$C_END" "$KEY"
-printf '  %s模型%s       gemini-2.5-flash / gemini-2.5-flash-lite / gemini-2.5-pro\n' "$C_OK" "$C_END"
+printf '  %s模型%s       gemini-4-hydrogen / gemini-4-carbon / gemini-4-argon / gemini-4-neon\n' "$C_OK" "$C_END"
+printf '               gemini-3.8-flash / gemini-3.5-flash（模型名不校验，其他 ID 也能直填）\n'
 printf '\n'
 printf '  自检：bash smoke-test.sh "%s" "%s"\n' "$URL" "$KEY"
 printf '  换 key：printf %%s "sk-$(openssl rand -hex 24)" | gcloud secrets versions add %s --data-file=-\n' "$KEY_SECRET"
