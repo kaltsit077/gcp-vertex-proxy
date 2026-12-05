@@ -2,7 +2,7 @@
 
 > 写给下一位接手这段代码的 AI。读完这份再动手，前面 8 小时的重复试错可以整段跳过。
 > 仓库：https://github.com/kaltsit077/gcp-vertex-proxy （public）
-> 最后更新：2026-12-05（第二轮：F1–F5 已落代码 + 42 项桩测；**仍未真机部署**）
+> 最后更新：2026-12-05（第二轮：F1–F5 已落代码 + 44 项桩测；**仍未真机部署**）
 
 ---
 
@@ -23,7 +23,7 @@
 | F3 usage + 花费 | 代码完成 | 桩测：非流式 usage 落日志、`cost()` 定价、无价记 n/a |
 | F4 日预算 | 代码完成（方案 B：内存计数） | 桩测：第二次请求 402 且上游零请求 |
 | F5 管理页 | 代码完成 | 桩测：401/503/200、HTML 无 key、计数一致 |
-| 测试 | `tests/test_app.py` 42 项全绿 | 不需要 socket、不需要 gcloud |
+| 测试 | `tests/test_app.py` 44 项全绿 | 不需要 socket、不需要 gcloud |
 | M0 真机部署 | **没做**（本机无 gcloud，且 googleapis 出网被本机代理挡住 502） | 见 2.6 |
 | M1 型号可用性摸底 | **没做**（需要 M0） | — |
 
@@ -61,7 +61,7 @@
 | `deploy.sh` | 251 | 7 步一键部署 + 构建前 `app.py --check` 自检 |
 | `smoke-test.sh` | 129 | 8 项自检，含逐型号探针与管理页鉴权 |
 | `README.md` | 310 | 用户视角文档 |
-| `tests/test_app.py` | 702 | 42 项桩测，不 bind socket |
+| `tests/test_app.py` | 725 | 44 项桩测，不 bind socket |
 
 ### 2.2 `app.py` 函数索引
 
@@ -118,7 +118,7 @@
 | `VERTEX_BASE` / `ACCESS_TOKEN` | 空 | 仅供本地桩测覆盖上游 |
 | `UPSTREAM_TIMEOUT` | `600` | 上游读超时 |
 | `FALLBACK_CHAIN` | 内置两条链 | `argon=carbon>hydrogen>flash;neon=hydrogen>flash`，启动校验单调性 |
-| `MODEL_COST_RANK` | 内置相对档位 | 只用于判断「换型号是否更贵」，**不是单价** |
+| `MODEL_COST_RANK` | 内置 = 各型号输出价 | 只用于判断「换型号是否更贵」；与 `PRICE_TABLE` 同源，但两者独立配置 |
 | `PRICE_TABLE` / `PRICE_TABLE_FILE` | 内置 2 个型号 | `{"型号":{"input":x,"output":y}}`，每百万 token 美元价 |
 | `STREAM_USAGE` | `1` | 流式自动加 `stream_options.include_usage`；被拒则自动停用 |
 | `DAILY_BUDGET_USD` | `0`（不限） | 日预算上限；超限 402 且不发上游 |
@@ -141,7 +141,7 @@ OPTIONS *                            → 204 + CORS（Expose-Headers 含 x-model
 
 ### 2.5 已验证 / 未验证
 
-**已验证（可复现，`python -m unittest discover -s tests`，42 项）**
+**已验证（可复现，`python -m unittest discover -s tests`，44 项）**
 
 - 语法：`python -m py_compile app.py`、`bash -n deploy.sh`、`bash -n smoke-test.sh` 全过。
 - 前缀归一：`gemini-4-argon` / `google/...` / `vertex_ai/...` / `gemini/...` → 同一个裸 ID；`gemini-3.8-flash` 保留 `temperature`。
@@ -224,9 +224,9 @@ OPTIONS *                            → 204 + CORS（Expose-Headers 含 x-model
 
 | 项 | 位置 | 与下面设计的偏差（重要，别按旧设计改） |
 |---|---|---|
-| F1 | `chain_models()` / `chain_problems()` / `_chat()` 的链循环 | 校验用的是 `MODEL_COST_RANK` 里的**相对档位**（argon>carbon>neon>hydrogen>flash），不是真实单价——carbon/neon/hydrogen 的官方价格还没拿到，硬编一个假价格比不给更糟。链里出现未知档位视同错误（拒绝启动），所以要新增型号时得同时补档位。流式的 `model` 改写是**逐行**做的（`readline()` 后 `replace`），所以只在发生 fallback 时才走这条路径，正常流式仍是原样字节转发。 |
+| F1 | `chain_models()` / `chain_problems()` / `_chat()` 的链循环 | 校验用的是 `MODEL_COST_RANK`，取自各型号**输出价**（argon 20 / carbon 20 / neon 15 / hydrogen 7.5 / flash 3.75，2026-12-05 核对多个价格页一致）。argon 与 carbon 现价相同，所以两者互相 fallback 都算「不上升」被放行；flash → argon 仍会被拒。链里出现未知档位视同错误（拒绝启动），新增型号要同时补档位。流式的 `model` 改写是**逐行**做的（`readline()` 后 `replace`），只在发生 fallback 时走这条路径，正常流式仍是原样字节转发。 |
 | F2 | `resolve_route()` / `forward_external()` / `PROVIDERS` | 顺序上是「先立骨架、默认关闭」，`MODELS` 清单里也不列带前缀的名字。Anthropic 同时发 `Authorization: Bearer` 与 `x-api-key` + `anthropic-version`；三家都不做跨 provider fallback（链只对 Vertex 生效）。provider key 在**调用时**读环境变量，方便 `gcloud run services update` 热改。 |
-| F3 | `cost()` / `usage_of()` / `record()` / `_relay_*()` | 流式默认**主动**加 `stream_options.include_usage`（`STREAM_USAGE=1`），与设计里「先验证再加」相反；补偿是：一旦上游 400 且报错提到 `stream_options`，同一型号立刻重发一次、去掉该字段，并在进程内永久停用。价格表只有 argon 与 3.8-flash 两个真实价，其余记 `n/a`。 |
+| F3 | `cost()` / `usage_of()` / `record()` / `_relay_*()` | 流式默认**主动**加 `stream_options.include_usage`（`STREAM_USAGE=1`），与设计里「先验证再加」相反；补偿是：一旦上游 400 且报错提到 `stream_options`，同一型号立刻重发一次、去掉该字段，并在进程内永久停用。价格表内置 4 族四个型号 + 3.8 Flash（2026-12-05 核对）；`gemini-3.5-flash` 已从官方价格页撤下且各站口径不一，故意留空记 `n/a`。 |
 | F4 | `budget_block()` / `STATE` | 选了方案 B（进程内存）。**只有配了单价的型号的消费才计入**（无价 → 不计），启动日志会点名这些型号；因此它只是兜底，不是硬账。超限返回 402 + `type: budget_exceeded`，且判在 `forward_*` 之前。`deploy.sh` 在 `DAILY_BUDGET_USD>0` 时自动 `--max-instances=1`。 |
 | F5 | `ADMIN_HTML` / `/admin*` / `_admin_gate()` | `ADMIN_KEY` 为空时返回 **503 admin_disabled**（不是 401），因为「没开」和「密码错」要能分开。key 支持 `?key=` 与 `x-api-key`，页面读到后 `history.replaceState` 抹掉地址栏并转存 `sessionStorage`；访问日志把 `?...` 整段替换成 `?<redacted>`。 |
 
@@ -371,13 +371,13 @@ M0 之前不要再给 `app.py` 加功能。功能已经堆到 1219 行，没有�
 - 不要在没有单价的情况下把花费算成 0（必须 `n/a`），也不要让预算对无价型号「看起来生效」。
 - 不要在 `/admin` 的 HTML 或日志里写 key；不要让入口 key 具备管理权限。
 - 不要把 `x-model-used` 去掉或改名：客户端靠它才知道答案质量为什么变了。
-- 不要把「本地桩测通过」当成「线上可用」上报。42 项全绿也只证明逻辑自洽，不证明 Vertex 会按假设返回。
+- 不要把「本地桩测通过」当成「线上可用」上报。44 项全绿也只证明逻辑自洽，不证明 Vertex 会按假设返回。
 - 本机改完代码先试 `git push`（本轮 GitHub API 走代理是通的），失败再走 Git Data API。
 
 ---
 
 ## 10. 一句话交接
 
-一个 1219 行的纯标准库代理，把「手机可用 + 零私钥 + 赠金 + 4 族」四件事里的前三件半做到了，**并且**把当初放弃 LiteLLM 丢掉的那五个能力（fallback / 多 provider / 用量 / 预算 / 管理页）全部补齐——但**它仍然没有在真实 GCP 上成功部署过一次**，所有验收都是 42 项桩测。
+一个 1219 行的纯标准库代理，把「手机可用 + 零私钥 + 赠金 + 4 族」四件事里的前三件半做到了，**并且**把当初放弃 LiteLLM 丢掉的那五个能力（fallback / 多 provider / 用量 / 预算 / 管理页）全部补齐——但**它仍然没有在真实 GCP 上成功部署过一次**，所有验收都是 44 项桩测。
 
 所以下一轮的唯一优先级是 M0：在 Cloud Shell 里 `bash deploy.sh`，`bash smoke-test.sh <URL> <KEY> <ADMIN_KEY>`，手机发一条消息。跑通之后再做 M1（型号摸底），然后拿真实响应确认 `usage` 与 `stream_options`，最后才轮到「要不要开多 provider」。**不要在这之前继续加功能。**

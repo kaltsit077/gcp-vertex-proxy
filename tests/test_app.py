@@ -260,7 +260,18 @@ class TestPureFunctions(unittest.TestCase):
         self.assertEqual(mod.cost("gemini-4-argon", 1_000_000, 0), 4.0)
         self.assertEqual(mod.cost("google/gemini-4-argon", 0, 1_000_000), 20.0)
         self.assertEqual(mod.cost("gemini-3.8-flash", 1_000_000, 1_000_000), 4.5)
-        self.assertIsNone(mod.cost("gemini-4-hydrogen", 1000, 1000))   # 没有单价 -> n/a
+        self.assertEqual(mod.cost("gemini-4-hydrogen", 1_000_000, 1_000_000), 9.0)
+        self.assertEqual(mod.cost("gemini-4-neon", 0, 1_000_000), 15.0)
+        self.assertEqual(mod.cost("gemini-4-carbon", 1_000_000, 0), 4.0)
+        self.assertIsNone(mod.cost("gemini-4-unknown", 1000, 1000))     # 没有单价 -> n/a
+        self.assertIsNone(mod.cost("gemini-3.5-flash", 1000, 1000))     # 故意留空 -> n/a
+
+    def test_chain_allows_equal_cost_but_not_rise(self):
+        mod = load()
+        # argon 与 carbon 同为 $20/M 输出，等价换型号放行；flash -> argon 才算成本上升
+        self.assertEqual(mod.chain_problems({"gemini-4-argon": ["gemini-4-carbon"]}), [])
+        self.assertEqual(mod.chain_problems({"gemini-4-carbon": ["gemini-4-argon"]}), [])
+        self.assertTrue(mod.chain_problems({"gemini-3.8-flash": ["gemini-4-argon"]}))
 
     def test_price_table_override(self):
         mod = load(PRICE_TABLE=json.dumps({"gemini-4-hydrogen": {"input": 1, "output": 2}}))
@@ -429,9 +440,9 @@ class TestUsageAccounting(unittest.TestCase):
 
     def test_unknown_price_logs_na_not_zero(self):
         mod = load()
-        stub = Stub([(None, 200, ok_payload(model="gemini-4-hydrogen"))])
+        stub = Stub([(None, 200, ok_payload(model="gemini-4-unknown"))])
         handler = make_handler(mod, "POST", "/v1/chat/completions",
-                               chat_body("gemini-4-hydrogen"),
+                               chat_body("gemini-4-unknown"),
                                {"Authorization": "Bearer sk-test-client"})
         with mock.patch.object(mod.urllib.request, "urlopen", stub):
             handler.do_POST()
@@ -515,15 +526,27 @@ class TestBudget(unittest.TestCase):
         mod = load()
         self.assertIsNone(mod.budget_block())
 
-    def test_budget_counts_only_when_price_known(self):
+    def test_budget_ignores_models_without_price(self):
         mod = load(DAILY_BUDGET_USD="0.0001")
-        stub = Stub([(None, 200, ok_payload(model="gemini-4-hydrogen"))])
+        stub = Stub([(None, 200, ok_payload(model="gemini-4-unknown",
+                                            prompt=1000, completion=1000))])
+        handler = make_handler(mod, "POST", "/v1/chat/completions",
+                               chat_body("gemini-4-unknown"),
+                               {"Authorization": "Bearer sk-test-client"})
+        with mock.patch.object(mod.urllib.request, "urlopen", stub):
+            handler.do_POST()
+        self.assertIsNone(mod.budget_block())   # 没单价就不算花费，不误拦
+
+    def test_budget_blocks_priced_model(self):
+        mod = load(DAILY_BUDGET_USD="0.0001")
+        stub = Stub([(None, 200, ok_payload(model="gemini-4-hydrogen",
+                                            prompt=1000, completion=1000))])
         handler = make_handler(mod, "POST", "/v1/chat/completions",
                                chat_body("gemini-4-hydrogen"),
                                {"Authorization": "Bearer sk-test-client"})
         with mock.patch.object(mod.urllib.request, "urlopen", stub):
             handler.do_POST()
-        self.assertIsNone(mod.budget_block())   # 没单价就不算花费，不误拦
+        self.assertIsNotNone(mod.budget_block())
 
 
 # ------------------------------------------------------------------ F5 admin

@@ -136,21 +136,26 @@ DEFAULT_CHAIN = {
     "gemini-3.8-flash": [],
     "gemini-3.5-flash": [],
 }
-# 相对成本档位：只用来判断「换型号是不是更贵」，不是真实单价。
-# 真实单价未知时宁可记 n/a，也不许猜一个数字去算钱。
+# 成本档位：取「输出价 USD / 百万 token」，用来判断「换型号是不是更贵」。
+# 链条两端档位相等（argon 与 carbon 现在同价）是允许的，变小或相等都放行。
 DEFAULT_COST_RANK = {
-    "gemini-4-argon": 100,
-    "gemini-4-carbon": 70,
-    "gemini-4-neon": 50,
-    "gemini-4-hydrogen": 45,
-    "gemini-3.8-flash": 10,
-    "gemini-3.5-flash": 10,
+    "gemini-4-argon": 20.0,
+    "gemini-4-carbon": 20.0,
+    "gemini-4-neon": 15.0,
+    "gemini-4-hydrogen": 7.5,
+    "gemini-3.8-flash": 3.75,
+    "gemini-3.5-flash": 3.75,
 }
 DEFAULT_PRICES = {
-    # 已知值，来自官方价格页（见 HANDOFF 第 4 节末尾）：
-    #   Argon 2026-12-01 起 $4 / $20 每百万 token
-    #   3.8 Flash 至 2026-12-31 $0.75 / $3.75，2027 起 $1.50 / $7.50
+    # 每百万 token 的美元价，取 2026-12-05 多个价格页的一致口径：
+    #   Argon / Carbon 2026-12-01 起 $4 / $20（之前的 $2/$10 导入价已到期）
+    #   Neon $3 / $15（无导入价），Hydrogen $1.50 / $7.50（无导入价）
+    #   3.8 Flash 至 2026-12-31 $0.75 / $3.75，2027-01-01 起 $1.50 / $7.50
+    # 3.5 Flash 已从官方价格页撤下且各站口径不一，故意留空 → 日志记 n/a
     "gemini-4-argon": {"input": 4.0, "output": 20.0},
+    "gemini-4-carbon": {"input": 4.0, "output": 20.0},
+    "gemini-4-neon": {"input": 3.0, "output": 15.0},
+    "gemini-4-hydrogen": {"input": 1.5, "output": 7.5},
     "gemini-3.8-flash": {"input": 0.75, "output": 3.75},
 }
 

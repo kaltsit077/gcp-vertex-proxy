@@ -121,10 +121,21 @@ FALLBACK_CHAIN="gemini-4-argon=gemini-4-carbon" bash deploy.sh
 {"event":"chat","model_requested":"gemini-4-argon","model_used":"gemini-4-hydrogen",
  "fallback_from":"gemini-4-argon","provider":"vertex","endpoint":"global",
  "status":200,"prompt":1203,"completion":88,"total":1291,
- "latency_ms":2410,"cost_usd":0.0069,"ts":"2026-12-05T14:20:11+0800"}
+ "latency_ms":2410,"cost_usd":0.0024645,"ts":"2026-12-05T14:20:11+0800"}
 ```
 
-- `cost_usd` 为 `"n/a"` 表示**这个型号没有配单价**，不是 0 元。内置只有两个价格（Argon `$4/$20`、3.8 Flash `$0.75/$3.75` 每百万 token），其余型号请自己填：
+- `cost_usd` 为 `"n/a"` 表示**这个型号没有配单价**，不是 0 元。内置价（每百万 token，2026-12-05 核对）：
+
+| 型号 | 输入 | 输出 |
+|---|---|---|
+| `gemini-4-argon` | $4.00 | $20.00 |
+| `gemini-4-carbon` | $4.00 | $20.00 |
+| `gemini-4-neon` | $3.00 | $15.00 |
+| `gemini-4-hydrogen` | $1.50 | $7.50 |
+| `gemini-3.8-flash` | $0.75 | $3.75 |
+| `gemini-3.5-flash` | — | —（官方价格页已撤下，故意留空，日志记 `n/a`） |
+
+价格会变，改法：
 
 ```bash
 # 键名就是型号 ID，值是每百万 token 的输入/输出美元价
@@ -283,7 +294,7 @@ gcloud iam service-accounts delete litellm-builder@<PROJECT_ID>.iam.gserviceacco
 
 ## 已验证 / 未验证
 
-**已在本地验证（42 项桩测，`python -m unittest discover -s tests`，不 bind socket）**
+**已在本地验证（44 项桩测，`python -m unittest discover -s tests`，不 bind socket）**
 
 - 纯函数：`vertex_host()` 三分支、型号前缀归一（三种写法）、4 族参数剥离、provider 路由与未知前缀 400、fallback 链单调性校验（反向链 / 自环都被拒）、`cost()` 定价（有价返定值、无价返 `None`）、usage 解析。
 - 端点轮换：429/429/200 的请求主机序列正好 global→us→eu；首枪 400 只发一次；全 429 两轮共 6 次、退避由桩替代。
@@ -305,6 +316,6 @@ gcloud iam service-accounts delete litellm-builder@<PROJECT_ID>.iam.gserviceacco
 
 ```bash
 python app.py --check                      # 只校验配置：链、价格表、预算、必填项
-python -m unittest discover -s tests -v    # 42 项桩测
+python -m unittest discover -s tests -v    # 44 项桩测
 bash -n deploy.sh && bash -n smoke-test.sh
 ```
