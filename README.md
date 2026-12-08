@@ -260,6 +260,7 @@ token 由 Cloud Run 的实例身份签发，磁盘上从来没有 `*.json` 凭�
 | `/admin` 返回 503 | 没配 `ADMIN_KEY` | 建 secret 并 `--update-secrets=ADMIN_KEY=...` |
 | `/admin` 返回 401 | 用了入口 key 而不是管理 key | 两把 key 分开的，用 `sk-admin-` 那把 |
 | 客户端一直转圈 | 客户端没开流式，或被中间层缓冲 | `smoke-test.sh` 第 5 项验服务端流式 |
+| `bash deploy.sh` 第一句就报 `: invalid option nameet: pipefail` | 脚本是 CRLF 检出：bash 读到的最后一行是 `set -o pipefail\r`，`\r` 让终端把报错刷成了这行乱码 | 新版脚本会自动转 LF 后重跑一次；旧版执行 `sed -i 's/\r$//' deploy.sh smoke-test.sh` |
 | 构建报 `PERMISSION_DENIED: iam.serviceAccounts.get` | 用了项目默认 Compute 账号（新项目默认 disabled） | 脚本始终传 `--service-account=<完整资源名>` |
 
 ## 换 key / 清理

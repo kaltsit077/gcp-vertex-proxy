@@ -2,6 +2,7 @@
 # 部署后自检：bash smoke-test.sh <BaseURL> <APIKey> [AdminKey]
 # 例：bash smoke-test.sh https://vertex-proxy-xxxx-an.a.run.app sk-xxxxxxxx sk-admin-xxxxxxxx
 # 第三项（管理页密钥）可省略；给了就多验两项管理页。
+[ -z "${__LF_FIXED:-}" ] && [ "$(head -c 512 "$0" | tr -cd '\015' | wc -c | tr -d '[:space:]')" != "0" ] && { sed -i 's/\r$//' "$0" && exec env __LF_FIXED=1 bash "$0" "$@"; }  # 若脚本是 CRLF 检出（Windows 克隆或编辑器），就地转 LF 后重跑一次
 set -uo pipefail
 
 URL="${1:-}"; KEY="${2:-}"; ADMIN="${3:-}"

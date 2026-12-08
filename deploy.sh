@@ -16,6 +16,7 @@
 #   DAILY_BUDGET_USD=0        日预算上限（USD），0 = 不限；>0 时自动把 max-instances 压到 1
 #   STREAM_USAGE=1            流式请求自动要 usage（上游不认会自动降级）
 #   MAX_INSTANCES=            留空则按预算自动决定（有预算 1，没预算 5）
+[ -z "${__LF_FIXED:-}" ] && [ "$(head -c 512 "$0" | tr -cd '\015' | wc -c | tr -d '[:space:]')" != "0" ] && { sed -i 's/\r$//' "$0" && exec env __LF_FIXED=1 bash "$0" "$@"; }  # 若脚本是 CRLF 检出（Windows 克隆或编辑器），就地转 LF 后重跑一次
 set -euo pipefail
 
 # 始终在脚本所在目录执行：构建上下文是 "."，跟你在哪敲命令无关

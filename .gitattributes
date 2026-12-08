@@ -1,0 +1,10 @@
+# 这个仓库在 Linux（Cloud Shell / Cloud Run）上运行，换行一律 LF。
+# 不写这几行的话，在 Windows 上克隆或编辑过再推上去的脚本会带 CRLF，
+# bash 读到的最后一行为 "pipefail\r"，报 "invalid option name" 这种看不懂的错。
+* text=auto eol=lf
+*.sh      text eol=lf
+*.py      text eol=lf
+Dockerfile text eol=lf
+*.md      text eol=lf
+*.yml     text eol=lf
+*.yaml    text eol=lf
