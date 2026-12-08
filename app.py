@@ -57,7 +57,7 @@ import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.1"
+VERSION = "1.1.1"
 
 
 # ============================================================ 配置
@@ -466,7 +466,9 @@ def record(entry: dict, cost_usd: float | None) -> dict:
     """一发请求一条结构化日志。进程内只做当日累计（管理页用），聚合交给 Cloud Logging。"""
     entry = dict(entry)
     entry.setdefault("ts", time.strftime("%Y-%m-%dT%H:%M:%S%z"))
-    entry["cost_usd"] = "n/a" if cost_usd is None else round(cost_usd, 8)
+    # 必须是 JSON null，不能是字符串 "n/a"：前端 money() 拿到 "n/a" 会 Number() 成 NaN，
+    # 管理页就会显示 $NaN（已出现过一次）。
+    entry["cost_usd"] = None if cost_usd is None else round(cost_usd, 8)
     prompt = int(entry.get("prompt") or 0)
     completion = int(entry.get("completion") or 0)
     status = int(entry.get("status") or 0)
@@ -481,7 +483,10 @@ def record(entry: dict, cost_usd: float | None) -> dict:
         STATE["prompt"] += prompt
         STATE["completion"] += completion
         if cost_usd is None:
-            STATE["cost_unknown"] += 1
+            # 只有「成功但拿不到 usage / 单价」才算无单价。失败请求本来就没有 token，
+            # 混进这个计数会让「2 条无单价」看起来像价格表缺项。
+            if 200 <= status < 300:
+                STATE["cost_unknown"] += 1
         else:
             STATE["cost"] += cost_usd
         bucket = STATE["by_model"].setdefault(
@@ -545,6 +550,32 @@ def recent(limit: int = 50) -> list:
 def _errbody(message: str, etype: str, code: int) -> bytes:
     return json.dumps({"error": {"message": message, "type": etype, "code": code}},
                       ensure_ascii=False).encode("utf-8")
+
+
+def upstream_message(data: bytes, limit: int = 240) -> str:
+    """从上游错误体里抽出能直接读懂的那句话。
+
+    上游 403 的原文形如 {"error":{"code":403,"message":"Permission
+    'aiplatform.endpoints.predict' denied on resource ...","status":"PERMISSION_DENIED"}}。
+    只回给客户端状态码、不记原文时，管理页只能显示一个 403，看不出是缺 IAM、
+    API 没启用，还是端点没铺这个型号。这个函数把 message 抽出来压成一行。
+    """
+    text = ""
+    try:
+        obj = json.loads((data or b"").decode("utf-8", "replace"))
+    except Exception:
+        obj = None
+    if isinstance(obj, dict):
+        err = obj.get("error")
+        if isinstance(err, dict):
+            text = str(err.get("message") or err.get("status") or "")
+        elif isinstance(err, str):
+            text = err
+        if not text:
+            text = str(obj.get("message") or "")
+    if not text:
+        text = (data or b"").decode("utf-8", "replace")
+    return " ".join(str(text).split())[:limit]
 
 
 def retryable_failure(code: int, data: bytes) -> bool:
@@ -714,7 +745,8 @@ let KEY = new URLSearchParams(location.search).get("key") || sessionStorage.getI
 if (KEY) { sessionStorage.setItem("k", KEY); history.replaceState(null, "", location.pathname); }
 
 const esc = s => String(s == null ? "" : s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
-const money = v => v == null ? "n/a" : "$" + Number(v).toFixed(v < 0.01 ? 4 : 2);
+const money = v => (v == null || !isFinite(Number(v))) ? "n/a"
+  : "$" + Number(v).toFixed(Number(v) < 0.01 ? 4 : 2);
 const num = v => Number(v || 0).toLocaleString("zh-CN");
 
 async function api(path) {
@@ -773,6 +805,7 @@ async function load() {
       return "<tr><td class='mono dim'>" + esc((r.ts || "").slice(11, 19)) + "</td><td class='mono'>" +
         esc(r.model_used) + (r.fallback_from ? " <span class='dim'>↩</span>" : "") +
         "</td><td class='" + (st < 300 ? "ok" : "bad") + "'>" + st +
+        (r.upstream_error ? "<div class='dim' style='max-width:280px;white-space:normal;font-size:11px;line-height:1.35;margin-top:2px'>" + esc(r.upstream_error) + "</div>" : "") +
         "</td><td>" + num(r.prompt) + "/" + num(r.completion) +
         "</td><td>" + (r.latency_ms || 0) + "ms</td><td>" + money(r.cost_usd) + "</td></tr>";
     }).join("") : "<tr><td colspan=6 class='dim'>暂无记录</td></tr>";
@@ -1046,12 +1079,15 @@ class Handler(BaseHTTPRequestHandler):
         if resp is None:
             used = chain[min(idx, len(chain) - 1)]     # 失败也要记下最后试的是哪个
             code, data = failure or (502, _errbody("上游无任何响应", "upstream_error", 502))
+            why = upstream_message(data)
             self._send_bytes(code, data)
             record({"event": "chat", "provider": provider, "model_requested": raw_model,
                     "model_used": used, "fallback_from": raw_model if used != bare else None,
                     "endpoint": endpoint, "status": code,
+                    "upstream_error": why or None,
                     "latency_ms": int((time.time() - started) * 1000)}, None)
-            log("POST chat %s -> %d（fail）" % (raw_model, code))
+            log("POST chat %s -> %d（fail）%s"
+                % (raw_model, code, ("：%s" % why) if why else ""))
             return
 
         meta = {

@@ -255,7 +255,7 @@ token 由 Cloud Run 的实例身份签发，磁盘上从来没有 `*.json` 凭�
 | 调用 402 `budget_exceeded` | 今日预算用完 | 调高 `DAILY_BUDGET_USD`，或等 UTC 零点 |
 | 调用 404 `model not found` | 该端点没铺这个型号；4 族只在 global/us/eu | 换 ID，或 `VERTEX_LOCATION=us bash deploy.sh` |
 | 调用 429 `RESOURCE_EXHAUSTED` | 共享池当下挤，非配额用尽 | 代理已轮换端点 + 降级型号；仍 429 就是全满，隔几秒重试 |
-| 调用 403 `permission` | 运行时账号缺 `roles/aiplatform.user` | 补 IAM 绑定 |
+| 调用 403 `permission` | 三种：运行时账号缺 `roles/aiplatform.user`、`aiplatform.googleapis.com` 刚 enable 权限还没传播、服务用了被禁用的默认 SA | 管理页「最近请求」状态列下方现在会直接显示上游原话，按原话判：`has not been used in project` = API 未启用/传播中；`Permission ... denied` = 缺 IAM；`gcloud run services describe vertex-proxy --region=asia-northeast1 --format='value(spec.template.spec.serviceAccountName)'` 核对跑的是哪个 SA |
 | 返回 502 `上游不可达` | 容器出网断了 | 看日志里的 `上游不可达（loc）` 后面那半句异常 |
 | `/admin` 返回 503 | 没配 `ADMIN_KEY` | 建 secret 并 `--update-secrets=ADMIN_KEY=...` |
 | `/admin` 返回 401 | 用了入口 key 而不是管理 key | 两把 key 分开的，用 `sk-admin-` 那把 |

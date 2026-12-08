@@ -449,7 +449,7 @@ class TestUsageAccounting(unittest.TestCase):
         _, headers, _ = response_of(handler)
         self.assertEqual(headers["x-cost-usd"], "n/a")
         entry = list(mod.STATE["recent"])[0]
-        self.assertEqual(entry["cost_usd"], "n/a")
+        self.assertIsNone(entry["cost_usd"])      # 必须是 null，字符串 "n/a" 会让管理页显示 $NaN
         self.assertEqual(mod.STATE["cost_unknown"], 1)
 
     def test_stream_usage_collected_and_model_rewritten(self):
@@ -719,6 +719,40 @@ class TestBasicSurface(unittest.TestCase):
     def test_no_key_refuses_to_start(self):
         mod = load(PROXY_API_KEY="")
         self.assertEqual(mod.main(["--check"]), 2)
+
+    def test_upstream_403_keeps_message_and_skips_cost_unknown(self):
+        mod = load()
+        body = json.dumps({"error": {
+            "code": 403,
+            "message": "Permission 'aiplatform.endpoints.predict' denied on resource "
+                       "'projects/test-proj/locations/global/publishers/google/models/gemini-4-argon'",
+            "status": "PERMISSION_DENIED"}}).encode()
+        stub = Stub([(None, 403, body)])
+        handler = make_handler(mod, "POST", "/v1/chat/completions",
+                               chat_body("gemini-4-argon"),
+                               {"Authorization": "Bearer sk-test-client"})
+        with mock.patch.object(mod.urllib.request, "urlopen", stub):
+            handler.do_POST()
+        status, _, payload = response_of(handler)
+        self.assertEqual(status, 403)
+        self.assertEqual(payload, body)                    # 上游原文照回，不吞
+        entry = list(mod.STATE["recent"])[0]
+        self.assertIn("Permission", entry["upstream_error"])
+        self.assertIn("gemini-4-argon", entry["upstream_error"])
+        self.assertIsNone(entry["cost_usd"])
+        self.assertEqual(mod.STATE["failed"], 1)
+        self.assertEqual(mod.STATE["cost_unknown"], 0)     # 失败请求不计入「无单价」
+
+    def test_upstream_message_shapes(self):
+        mod = load()
+        messy = json.dumps({"error": {"message": "  Vertex AI API has not been used   in "
+                                                 "project x ", "status": "PERMISSION_DENIED"}}).encode()
+        self.assertEqual(mod.upstream_message(messy), "Vertex AI API has not been used in project x")
+        self.assertEqual(mod.upstream_message(b'{"error":"plain string"}'), "plain string")
+        self.assertEqual(mod.upstream_message(b'not json at all'), "not json at all")
+        self.assertEqual(mod.upstream_message(b''), "")
+        self.assertEqual(mod.upstream_message(b'{"message":"\u4e2d\u6587\u9519\u8bef"}'), "\u4e2d\u6587\u9519\u8bef")
+        self.assertEqual(len(mod.upstream_message(b"x" * 999)), 240)
 
 
 if __name__ == "__main__":
